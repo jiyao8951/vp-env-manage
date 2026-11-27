@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import {
   envPathAudit,
   errText,
@@ -7,20 +8,32 @@ import {
   pinBackup,
   pinInspect,
   pinPreview,
+  vpCancel,
   vpEnvCurrent,
   vpEnvInstall,
   vpEnvList,
   vpEnvPin,
   vpEnvUnpin,
   vpInstallProject,
+  vpSelfCheck,
+  VP_STATUS_EVENT,
+  vpsyncApply,
+  vpsyncMigrate,
+  vpsyncState,
+  vpsyncVersions,
   type PathAudit,
   type PinChange,
   type PinReport,
   type VpCandidate,
   type VpCurrentResult,
+  type VpEnsureResult,
   type VpListResult,
+  type VpPlusState,
+  type VpPlusVersions,
+  type VpSelfCheck,
+  type VpStatusPayload,
 } from "../lib/api";
-import { displayVersion } from "../lib/version";
+import { displayVersion, parseSemver } from "../lib/version";
 import {
   PIN_TARGETS,
   REVALIDATE_MS,
@@ -28,6 +41,7 @@ import {
   SkeletonRows,
   TONE_ICON,
   TTL_LOCAL,
+  TTL_REMOTE,
   envRevision,
   modeInfo,
   pathInside,
@@ -49,6 +63,9 @@ interface Props {
   projectDir: string | null;
   onProjectDirChange: (dir: string) => void;
   notify: Notify;
+  /** App 启动自检结果（与系统页同一来源）：Vite+ 未就绪时停用本页写入操作 */
+  ensure: VpEnsureResult | null;
+  ensureBusy: boolean;
 }
 
 async function confirm(message: string, title: string): Promise<boolean> {
@@ -58,6 +75,9 @@ async function confirm(message: string, title: string): Promise<boolean> {
     return typeof window !== "undefined" && window.confirm(message);
   }
 }
+
+/** core 版本 → npm 别名写法（package.json 中 vite / overrides.vite 的值） */
+const vpPlusAliasOf = (core: string) => `npm:@voidzero-dev/vite-plus-core@${core}`;
 
 /** 把预览结果压成确认框里的一句话，避免再单独做一步「变更预览 + 确认写入」 */
 function describeChanges(changes: PinChange[]): string {
@@ -71,13 +91,45 @@ function describeChanges(changes: PinChange[]): string {
   return changes.map((c) => `${label[c.action] ?? c.action} ${c.path}`).join("\n");
 }
 
+/** vite-plus 远端版本列表的本地缓存（结构与 readRemoteCache 相同，但数据形状不同） */
+const VPPLUS_CACHE_KEY = "envmanager.remote.vpplus";
+
+function readVpPlusCache(): { at: number; data: VpPlusVersions } | null {
+  try {
+    const raw = localStorage.getItem(VPPLUS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { at?: number; data?: VpPlusVersions };
+    if (typeof parsed.at !== "number" || !parsed.data) return null;
+    return { at: parsed.at, data: parsed.data };
+  } catch {
+    return null;
+  }
+}
+
+function writeVpPlusCache(data: VpPlusVersions) {
+  try {
+    localStorage.setItem(VPPLUS_CACHE_KEY, JSON.stringify({ at: Date.now(), data }));
+  } catch {
+    /* 存储配额不足时静默忽略 */
+  }
+}
+
 /**
  * 项目页：版本清单只来自系统已安装列表（vp env list）。
  * 流程是「先在系统页装好版本 → 再到这里固定到项目」，所以不提供可安装版本列表。
  * 写操作全部走 quiet 模式：成功只弹一个短 toast，不产生页面内反馈条或控制台。
  */
-export default function ProjectView({ vpPath, projectDir, onProjectDirChange, notify }: Props) {
+export default function ProjectView({
+  vpPath,
+  projectDir,
+  onProjectDirChange,
+  notify,
+  ensure,
+  ensureBusy,
+}: Props) {
   const hasDir = !!projectDir && !!projectDir.trim();
+  /** L1 检查（vp 存在、身份正确且 ≥ 最低版本）：未通过时本页写入操作全部停用 */
+  const vpReady = !!ensure?.ok && !!ensure?.compliant;
   const cacheKey = `${vpPath ?? ""}|${projectDir ?? ""}`;
   // 先用该项目上次成功的快照渲染（避免每次进页面都等三条命令），再在后台核对
   const [cached] = useState(() => (hasDir ? readProjectCache(cacheKey) : null));
@@ -191,8 +243,13 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
     return () => window.removeEventListener("focus", onFocus);
   }, [refresh]);
 
-  /** 项目内 vp CLI 副本：优先复用系统页缓存的 PATH 审计，避免每次进页面都重跑 vp --version */
+  /** 项目内 vp CLI 副本：优先复用系统页缓存的 PATH 审计，避免每次进页面都重跑 vp --version。
+   *  未选择项目目录时不检测，等选好后再执行 */
   useEffect(() => {
+    if (!hasDir) {
+      setProjectCopies([]);
+      return;
+    }
     let alive = true;
     const applyAudit = (audit: PathAudit | null) => {
       if (!alive) return;
@@ -213,7 +270,7 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
     return () => {
       alive = false;
     };
-  }, [vpPath, projectDir]);
+  }, [hasDir, vpPath, projectDir]);
 
   const needDir = (): boolean => {
     if (hasDir) return true;
@@ -320,6 +377,292 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
     }
   };
 
+  /* ------------------------------------------------------ Vite+ 依赖同步 */
+
+  const [vpPlusState, setVpPlusState] = useState<VpPlusState | null>(null);
+  const [vpPlusStateError, setVpPlusStateError] = useState<string | null>(null);
+  const [vpPlusVersions, setVpPlusVersions] = useState<VpPlusVersions | null>(
+    () => readVpPlusCache()?.data ?? null,
+  );
+  const [vpPlusVersionsError, setVpPlusVersionsError] = useState<string | null>(null);
+  const [selfCheck, setSelfCheck] = useState<VpSelfCheck | null>(null);
+  const vpPlusSeqRef = useRef(0);
+
+  /** 读取项目 package.json 中 vite-plus 相关依赖现状 */
+  const refreshVpPlusState = useCallback(async () => {
+    if (!projectDir || !projectDir.trim()) {
+      setVpPlusState(null);
+      setVpPlusStateError(null);
+      return;
+    }
+    const seq = ++vpPlusSeqRef.current;
+    try {
+      const state = await vpsyncState(projectDir);
+      if (seq !== vpPlusSeqRef.current) return;
+      setVpPlusState(state);
+      setVpPlusStateError(null);
+    } catch (e) {
+      if (seq !== vpPlusSeqRef.current) return;
+      setVpPlusState(null);
+      setVpPlusStateError(errText(e));
+    }
+  }, [projectDir]);
+
+  useEffect(() => {
+    void refreshVpPlusState();
+  }, [refreshVpPlusState]);
+
+  /** 远端版本列表：TTL 内用缓存，过期或失败保留旧数据并提示；手动刷新可跳过 TTL。
+   *  未选择项目目录时先不请求，等选好后再拉取 */
+  const [vpPlusForce, setVpPlusForce] = useState(0);
+  useEffect(() => {
+    if (!hasDir) return;
+    const cached = readVpPlusCache();
+    if (!vpPlusForce && cached && Date.now() - cached.at < TTL_REMOTE) {
+      setVpPlusVersions(cached.data);
+      setVpPlusVersionsError(null);
+      return;
+    }
+    let alive = true;
+    const seq = ++vpPlusSeqRef.current;
+    vpsyncVersions()
+      .then((data) => {
+        if (!alive || seq !== vpPlusSeqRef.current) return;
+        setVpPlusVersions(data);
+        setVpPlusVersionsError(null);
+        writeVpPlusCache(data);
+      })
+      .catch((e) => {
+        if (!alive || seq !== vpPlusSeqRef.current) return;
+        setVpPlusVersionsError(errText(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [hasDir, vpPlusForce]);
+
+  /** 系统 vp 统一检测结果：「是否最新」与系统页共用 vp_self_check 单源判定（后端 24h 缓存）。
+   *  未选择项目目录时先不检测，等选好后再执行 */
+  useEffect(() => {
+    if (!hasDir) return;
+    let alive = true;
+    vpSelfCheck(vpPath)
+      .then((r) => {
+        if (alive) setSelfCheck(r);
+      })
+      .catch(() => {
+        if (alive) setSelfCheck(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [hasDir, vpPath]);
+
+  /** 有 core 映射的正式版本（降序）；registry 列表只用于取目标版本的配套 core 映射 */
+  const vpPlusStable = (vpPlusVersions?.versions ?? []).filter((v) => !v.prerelease && v.core);
+  /** 系统 vp CLI 是否已是最新版：统一读 vp_self_check 的官方 up_to_date 判定（单源），
+   *  不再用 registry 列表与本地版本做字符串比较，避免两通道结论分歧 */
+  const vpPlusSystemLatest = !!selfCheck?.up_to_date;
+  /** 未接入 vite-plus：既没有 vite-plus 依赖，vite / overrides.vite 也没用 core 别名 */
+  const vpPlusNoDeps = !!vpPlusState && !vpPlusState.has_vite_plus && !vpPlusState.core_version;
+  /** 系统 vp 已确认最新时，其版本号即同步目标：项目依赖对齐本机 CLI（官方 migrate 语义），
+   *  不取 registry 最新，避免把项目同步到比 CLI 更新的版本 */
+  const vpSyncTarget = vpPlusSystemLatest ? (selfCheck?.current ?? null) : null;
+  /** 目标版本在 registry 里的配套 core 版本（仅用于展示与写入别名） */
+  const vpSyncTargetCore =
+    (vpSyncTarget ? vpPlusStable.find((v) => v.version === vpSyncTarget)?.core : null) ?? null;
+  const projectVpPlusVersion = vpPlusState?.vite_plus_value ?? null;
+
+  /** 语义化比较：a < b → -1，相等 → 0，a > b → 1（缺段按 0 补齐） */
+  const cmpSemver = (a: string, b: string): number => {
+    const A = parseSemver(a);
+    const B = parseSemver(b);
+    for (let i = 0; i < 3; i++) {
+      if (A[i] !== B[i]) return A[i] < B[i] ? -1 : 1;
+    }
+    return 0;
+  };
+
+  /** 项目声明值可判定的写法：具体版本（含 ^ ~ v 前缀）或下限范围（>= / >）；其余为 unknown */
+  type ParsedSpec =
+    | { kind: "exact" | "min" | "min-strict"; version: string }
+    | { kind: "any" }
+    | { kind: "unknown" };
+  const parseProjectSpec = (spec: string): ParsedSpec => {
+    const s = spec.trim();
+    if (!s || s === "*" || s === "latest" || s.startsWith("workspace:")) {
+      return { kind: "any" };
+    }
+    // 整串锚定：`>=1.8.0` / `> 1.9` 可判定；带第二个约束（如 `>=26.13.0 26.13.0`）判 unknown
+    const min = /^(>=|>)\s*v?(\d+(?:\.\d+){0,2})$/.exec(s);
+    if (min) return { kind: min[1] === ">=" ? "min" : "min-strict", version: min[2] };
+    const exact = /^[\^~=]*\s*v?(\d+(?:\.\d+){0,2})$/.exec(s);
+    if (exact) return { kind: "exact", version: exact[1] };
+    return { kind: "unknown" };
+  };
+
+  /**
+   * 项目 vite-plus 声明与同步目标（CLI 版本）的对比结论：
+   * - behind：落后于 CLI → 提供「更新到 vX」
+   * - ahead：声明高于 CLI → 只提示先升级 CLI，不提供降级
+   * - satisfied / unknown：无事可做，按「已完成即隐藏」的设计不显示面板
+   */
+  const vpPlusVersionState: "no-deps" | "behind" | "ahead" | "satisfied" | "unknown" = (() => {
+    if (!vpPlusState) return "unknown";
+    if (vpPlusNoDeps) return "no-deps";
+    if (!vpSyncTarget || !projectVpPlusVersion) return "unknown";
+    const parsed = parseProjectSpec(projectVpPlusVersion);
+    switch (parsed.kind) {
+      case "any":
+        return "satisfied";
+      case "min":
+        // `>=X`：CLI 满足下限即视为已对齐，否则项目要求比 CLI 更新
+        return cmpSemver(parsed.version, vpSyncTarget) <= 0 ? "satisfied" : "ahead";
+      case "min-strict":
+        // `>X`：CLI 需严格高于下限
+        return cmpSemver(parsed.version, vpSyncTarget) < 0 ? "satisfied" : "ahead";
+      case "exact": {
+        const c = cmpSemver(parsed.version, vpSyncTarget);
+        return c < 0 ? "behind" : c === 0 ? "satisfied" : "ahead";
+      }
+      default:
+        return "unknown";
+    }
+  })();
+
+  /**
+   * 面板只在「系统 vp 已是最新 且 项目需要处理」时显示：
+   * - 未接入 vite-plus → 提供 vp migrate 迁移
+   * - 声明版本落后于 CLI → 提供更新
+   * - 声明版本高于 CLI → 只提示先升级 CLI（不提供降级）
+   * 系统 vp 非最新、已对齐、未选目录或状态无法判定时一律隐藏。
+   */
+  const vpPlusVisible =
+    hasDir &&
+    vpPlusSystemLatest &&
+    !!vpPlusState &&
+    (vpPlusVersionState === "no-deps" ||
+      vpPlusVersionState === "behind" ||
+      vpPlusVersionState === "ahead");
+
+  /** 点同步按钮：把项目对齐到本机 CLI 版本；确认框列出逐字段变更，写前由后端自动备份 */
+  const doVpSync = async () => {
+    if (!needDir() || !vpSyncTarget || !vpSyncTargetCore) return;
+    const alias = vpPlusAliasOf(vpSyncTargetCore);
+    const lines: string[] = [];
+    if (vpPlusState?.vite_plus_value) {
+      lines.push(
+        `${vpPlusState.vite_plus_slot ?? "devDependencies"}.vite-plus: ${vpPlusState.vite_plus_value} → ${vpSyncTarget}`,
+      );
+    }
+    if (vpPlusState?.vite_value) {
+      lines.push(
+        `${vpPlusState.vite_slot ?? "devDependencies"}.vite: ${vpPlusState.vite_value} → ${alias}`,
+      );
+    }
+    if (vpPlusState?.overrides_vite) {
+      lines.push(`overrides.vite: ${vpPlusState.overrides_vite} → ${alias}`);
+    }
+    const ok = await confirm(
+      `将把项目的 Vite+ 依赖对齐到本机 CLI 版本 vite-plus ${vpSyncTarget}` +
+        `（配套 @voidzero-dev/vite-plus-core@${vpSyncTargetCore}）：\n${projectDir}\n\n` +
+        `${lines.join("\n") || "（字段无变化）"}\n\n` +
+        `其它依赖保持不动；执行前会自动备份 package.json。完成后请点「安装项目依赖」生效。`,
+      "Vite+ 依赖同步",
+    );
+    if (!ok) return;
+    const done = await ops.runOp(
+      `同步 vite-plus 到 ${vpSyncTarget}`,
+      () => vpsyncApply(projectDir!, vpSyncTarget),
+      (out) => out,
+    );
+    if (done) void refreshVpPlusState();
+  };
+
+  /* -------------------------------------------- vp migrate 弹窗（流式日志） */
+
+  const [migrateOpen, setMigrateOpen] = useState(false);
+  const [migrateLines, setMigrateLines] = useState<string[]>([]);
+  const [migrateRunning, setMigrateRunning] = useState(false);
+  const [migrateCancelled, setMigrateCancelled] = useState(false);
+  const [migrateStartedAt, setMigrateStartedAt] = useState<number | null>(null);
+  const [migrateStage, setMigrateStage] = useState<VpStatusPayload | null>(null);
+  const [migrateFinished, setMigrateFinished] = useState<{
+    ok: boolean;
+    cancelled: boolean;
+    text: string;
+  } | null>(null);
+  const migrateLogRef = useRef<HTMLPreElement | null>(null);
+
+  // 弹窗打开期间订阅后端逐行输出事件（与系统页升级共用 VP_STATUS_EVENT）
+  useEffect(() => {
+    if (!migrateOpen) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<VpStatusPayload>(VP_STATUS_EVENT, (e) => {
+      if (disposed || !e.payload?.message) return;
+      setMigrateStage(e.payload);
+      setMigrateLines((prev) => [...prev, e.payload.message]);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [migrateOpen]);
+
+  // 新输出到达时自动滚到底部
+  useEffect(() => {
+    const el = migrateLogRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [migrateLines]);
+
+  /** 未接入 vite-plus 的项目：确认后在弹窗中执行官方迁移 vp migrate --no-interactive */
+  const doVpMigrate = async () => {
+    if (!needDir()) return;
+    const ok = await confirm(
+      `将在项目目录执行官方迁移命令 vp migrate --no-interactive：\n${projectDir}\n\n` +
+        `迁移会把项目接入 vite-plus（依赖改写、配置与锁文件由 vp 官方完成）；` +
+        `建议项目使用 Vite 7+ / Vitest 4+。完成后请点「安装项目依赖」。\n\n` +
+        `迁移会修改 package.json 等文件，请先保存或提交当前改动。`,
+      "接入 vite-plus",
+    );
+    if (!ok) return;
+    setMigrateOpen(true);
+    setMigrateLines([]);
+    setMigrateFinished(null);
+    setMigrateCancelled(false);
+    setMigrateStage(null);
+    setMigrateRunning(true);
+    setMigrateStartedAt(Date.now());
+    try {
+      const out = await vpsyncMigrate(projectDir!, vpPath);
+      setMigrateFinished({ ok: true, cancelled: false, text: out });
+      notify("success", "已完成 vp migrate", "接下来请点「安装项目依赖」");
+      void refreshVpPlusState();
+      void refresh(true);
+    } catch (e) {
+      const text = errText(e);
+      const cancelled = text.includes("取消");
+      setMigrateFinished({ ok: false, cancelled, text });
+      if (!cancelled) notify("error", "vp migrate 失败", text);
+    } finally {
+      setMigrateRunning(false);
+      setMigrateStartedAt(null);
+    }
+  };
+
+  const cancelMigrate = async () => {
+    setMigrateCancelled(true);
+    try {
+      await vpCancel();
+    } catch {
+      /* 取消失败时等待命令自然结束或超时 */
+    }
+  };
+
   /* ------------------------------------------------------------ 派生数据 */
 
   const mode = modeInfo(current?.node?.mode ?? current?.package_manager?.mode);
@@ -334,6 +677,19 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
     : null;
   const usedByProject = (selector: string, v: string): boolean =>
     selector === "node" ? pinnedNode === v : selector === pmName && pinnedPm === v;
+
+  /** vp 1.8.0 写到 stderr 的配置警告（如非法 engines.node） */
+  const currentWarnings = current?.warnings ?? [];
+  /** 系统优先模式下 vp 1.8.0 不再强制切换包管理器，实际版本可能与固定值不同 */
+  const exactVersion = /^\d+(?:\.\d+){0,2}$/;
+  const pinnedPmEntry = pmName
+    ? effectivePins.find((e) => e.key === pmName && exactVersion.test(e.value.trim()))
+    : undefined;
+  const pmMismatch =
+    mode.tone === "warn" &&
+    !!pinnedPmEntry &&
+    !!pinnedPm &&
+    displayVersion(pinnedPmEntry.value) !== pinnedPm;
 
   const head = (
     <div className="page-head">
@@ -383,6 +739,17 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
         </button>
       </section>
 
+      {/* L1 检查未通过（vp 缺失 / 版本过低 / 身份不对）：停用本页全部写入操作并引导到系统页。
+          自检进行中不显示，避免每次启动闪一下警告条 */}
+      {!vpReady && !ensureBusy ? (
+        <OperationFeedback
+          tone="warn"
+          title="Vite+ 环境未就绪，本页写入操作已停用"
+          detail={ensure?.error ?? "启动自检未通过。"}
+          note="固定 / 取消固定 / 安装等操作依赖全局 Vite+ CLI；请先到「系统」页完成安装或升级，然后点本页「刷新」重试。"
+        />
+      ) : null}
+
       {ops.busy ? (
         <OperationProgress
           label={ops.busy}
@@ -408,24 +775,22 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
         />
       ) : null}
 
-      {!hasDir ? (
-        <div className="card" style={{ padding: 24 }}>
-          <div className="empty-state">
+      {/* 未选择项目目录时：主体遮罩提示，不发任何检测请求；选好目录后遮罩消失并自动开始检测 */}
+      <div className={`project-body${hasDir ? "" : " is-masked"}`}>
+        {!hasDir ? (
+          <div className="project-mask">
             <span className="empty-state-icon">
               <Icon name="folder" size={22} />
             </span>
-            <div className="empty-state-title">先选择一个项目目录</div>
+            <div className="empty-state-title">请先选择项目</div>
             <div className="empty-state-desc">
               本页只展示并修改所选项目的环境：解析 pin、固定版本、安装项目环境或依赖。
             </div>
-            <div className="empty-state-actions">
-              <button className="btn primary sm" onClick={() => void pickDir()}>
-                选择项目目录
-              </button>
-            </div>
+            <button className="btn primary sm" onClick={() => void pickDir()}>
+              选择项目目录
+            </button>
           </div>
-        </div>
-      ) : (
+        ) : null}
         <>
           <div className="status-cards">
             <StatusCard
@@ -490,8 +855,13 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
                   <span className="muted small">需要新版本请先到「系统」页安装</span>
                 </div>
 
-                {loadError ? (
+                {/* L1 未通过时环境读取必然失败，根因已在页面顶部说明，这里不再重复 */}
+                {loadError && vpReady ? (
                   <div className="inline-warn danger">项目环境读取失败：{loadError}</div>
+                ) : null}
+
+                {currentWarnings.length ? (
+                  <div className="inline-warn">{currentWarnings.join("；")}</div>
                 ) : null}
 
                 <div className="list-scroll">
@@ -525,7 +895,7 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
                                       {already ? null : (
                                         <button
                                           className="btn sm primary"
-                                          disabled={!!ops.busy}
+                                          disabled={!!ops.busy || !vpReady}
                                           title="把该版本写入当前项目的 pin 文件"
                                           onClick={() => void doPinVersion(specFor(s.id, v, true))}
                                         >
@@ -643,6 +1013,15 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
                       .join("；")}
                   </div>
                 ) : null}
+                {pmMismatch ? (
+                  <div className="inline-warn">
+                    系统优先模式下实际运行的 {pmName} {pinnedPm} 与固定值 {pinnedPmEntry!.value}{" "}
+                    不一致：Vite+ 1.8.0 不会强制切换系统包管理器。
+                  </div>
+                ) : null}
+                {pinReport?.warnings.length ? (
+                  <div className="inline-warn">{pinReport.warnings.join("；")}</div>
+                ) : null}
               </section>
 
               <section className="panel">
@@ -678,7 +1057,7 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
                   </select>
                   <button
                     className="btn sm danger"
-                    disabled={!!ops.busy}
+                    disabled={!!ops.busy || !vpReady}
                     onClick={() => void doUnpin()}
                   >
                     <Icon name="x" size={13} />
@@ -687,12 +1066,111 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
                 </div>
               </section>
 
+              {vpPlusVisible && (
+                <section className="panel">
+                  <div className="panel-head">Vite+ 依赖同步</div>
+                  <div className="detail-list">
+                    <div className="detail-row">
+                      <span>当前 vite-plus</span>
+                      <b
+                        title={
+                          vpPlusState
+                            ? `${vpPlusState.vite_plus_slot ?? "devDependencies"} · ${vpPlusState.manifest}`
+                            : undefined
+                        }
+                      >
+                        {vpPlusState
+                          ? (vpPlusState.vite_plus_value ??
+                            (vpPlusState.has_vite_plus ? "—" : "未声明"))
+                          : "—"}
+                      </b>
+                    </div>
+                    <div className="detail-row">
+                      <span>当前 core</span>
+                      <b>{vpPlusState?.core_version ?? "—"}</b>
+                    </div>
+                    <div className="detail-row">
+                      <span>最新版本</span>
+                      <b title={vpSyncTargetCore ? `配套 core ${vpSyncTargetCore}` : undefined}>
+                        {vpSyncTarget
+                          ? vpSyncTargetCore
+                            ? `${vpSyncTarget} · core ${vpSyncTargetCore}`
+                            : `${vpSyncTarget}（core 待获取）`
+                          : "—"}
+                      </b>
+                    </div>
+                    <div className="detail-row">
+                      <span>数据源</span>
+                      <span className="ellipsis">{vpPlusVersions?.source_label ?? "—"}</span>
+                    </div>
+                  </div>
+                  <div className="panel-actions">
+                    {vpPlusNoDeps ? (
+                      <button
+                        className="btn sm primary"
+                        disabled={!!ops.busy || !vpReady}
+                        title="执行官方迁移 vp migrate --no-interactive，把项目接入 vite-plus"
+                        onClick={() => void doVpMigrate()}
+                      >
+                        <Icon name="plus" size={13} />
+                        接入 vite-plus
+                      </button>
+                    ) : vpPlusVersionState === "behind" ? (
+                      <button
+                        className="btn sm primary"
+                        disabled={!!ops.busy || !vpReady || !vpPlusState || !vpSyncTargetCore}
+                        title={`对齐 package.json 中的 vite-plus 与 vite / overrides.vite 到本机 CLI 版本${vpSyncTarget ? `（${vpSyncTarget} · core ${vpSyncTargetCore ?? "—"}）` : ""}`}
+                        onClick={() => void doVpSync()}
+                      >
+                        <Icon name="refresh" size={13} />
+                        {vpSyncTarget ? `更新到 ${vpSyncTarget}` : "更新到最新"}
+                      </button>
+                    ) : null}
+                    <button
+                      className="btn sm ghost"
+                      disabled={!!ops.busy}
+                      title="重新获取 vite-plus 远端版本列表"
+                      onClick={() => setVpPlusForce(Date.now())}
+                    >
+                      <Icon name="refresh" size={13} />
+                    </button>
+                  </div>
+                  {vpPlusStateError ? (
+                    <div className="inline-warn danger">Vite+ 依赖读取失败：{vpPlusStateError}</div>
+                  ) : null}
+                  {vpPlusVersionsError ? (
+                    <div className="inline-warn danger">
+                      vite-plus 版本列表获取失败：{vpPlusVersionsError}
+                      {vpPlusVersions ? "（以下信息来自本地缓存）" : ""}
+                    </div>
+                  ) : null}
+                  {vpPlusNoDeps ? (
+                    <div className="inline-warn">
+                      当前项目未接入 vite-plus：package.json 未声明 vite-plus，vite / overrides.vite
+                      也未使用 @voidzero-dev/vite-plus-core 别名。可点「接入
+                      vite-plus」执行官方迁移（vp migrate --no-interactive）。
+                    </div>
+                  ) : null}
+                  {vpPlusVersionState === "ahead" ? (
+                    <div className="inline-warn">
+                      项目声明的 vite-plus 版本（{projectVpPlusVersion}）高于本机 CLI （v
+                      {vpSyncTarget}）。请先把「系统」页的 Vite+
+                      升级到不低于项目声明的版本再做同步；这里不把项目降级回旧版本。
+                    </div>
+                  ) : null}
+                  <div className="hint">
+                    独立于运行时版本管理：只更新 package.json 中的 vite-plus 与 vite /
+                    overrides.vite，其它依赖不动；写入前自动备份，完成后需点「安装项目依赖」生效。
+                  </div>
+                </section>
+              )}
+
               <section className="panel">
                 <div className="panel-head">安装到当前项目</div>
                 <div className="panel-actions">
                   <button
                     className="btn sm"
-                    disabled={!!ops.busy}
+                    disabled={!!ops.busy || !vpReady}
                     onClick={() => void doInstallProjectEnv()}
                     title="vp env install：按项目的 pin / packageManager 一次性装齐 Node.js 与包管理器"
                   >
@@ -701,7 +1179,7 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
                   </button>
                   <button
                     className="btn sm"
-                    disabled={!!ops.busy}
+                    disabled={!!ops.busy || !vpReady}
                     onClick={() => void doInstallProjectDeps()}
                     title="vp install：按 package.json 安装依赖，不改 Node / 包管理器版本"
                   >
@@ -733,7 +1211,86 @@ export default function ProjectView({ vpPath, projectDir, onProjectDirChange, no
             </aside>
           </div>
         </>
-      )}
+      </div>
+
+      {/* vp migrate 弹窗：完整流式展示官方迁移的每一步输出 */}
+      {migrateOpen ? (
+        <div className="backdrop" role="dialog" aria-modal="true" aria-label="接入 vite-plus">
+          <div className="modal lg vp-upgrade-modal">
+            <div className="modal-head">
+              <div>
+                <h3 className="modal-title">接入 vite-plus（vp migrate）</h3>
+                <p className="modal-desc">
+                  正在项目目录执行 <code>vp migrate --no-interactive</code>：依赖改写、配置与锁文件
+                  由 vp 官方完成，下方实时显示完整过程，可随时取消。
+                </p>
+              </div>
+            </div>
+            <div className="modal-body">
+              {migrateRunning ? (
+                <OperationProgress
+                  label="vp migrate"
+                  startedAt={migrateStartedAt}
+                  onCancel={() => void cancelMigrate()}
+                  cancelled={migrateCancelled}
+                  stage={
+                    migrateStage
+                      ? { phase: migrateStage.phase, message: migrateStage.message }
+                      : null
+                  }
+                />
+              ) : migrateFinished ? (
+                <div className={`vp-upgrade-result ${migrateFinished.ok ? "ok" : "warn"}`}>
+                  {migrateFinished.ok
+                    ? "迁移完成，请点「安装项目依赖」使新依赖生效。"
+                    : migrateFinished.cancelled
+                      ? "已取消迁移。"
+                      : "迁移失败，可查看下方输出定位原因。"}
+                </div>
+              ) : null}
+              <pre
+                className={
+                  migrateLines.length ? "console vp-upgrade-log" : "console empty vp-upgrade-log"
+                }
+                ref={migrateLogRef}
+              >
+                {migrateLines.length
+                  ? migrateLines.join("\n")
+                  : migrateFinished?.text
+                    ? migrateFinished.text
+                    : migrateRunning
+                      ? "正在启动 vp migrate，等待输出…"
+                      : "暂无输出"}
+              </pre>
+            </div>
+            <div className="modal-foot">
+              <div className="modal-foot-side">
+                <button
+                  className="btn ghost sm"
+                  disabled={!migrateLines.length}
+                  onClick={() =>
+                    void navigator.clipboard?.writeText(migrateLines.join("\n")).catch(() => {})
+                  }
+                >
+                  复制日志
+                </button>
+              </div>
+              {migrateRunning ? null : (
+                <button
+                  className="btn primary"
+                  onClick={() => {
+                    setMigrateOpen(false);
+                    void refreshVpPlusState();
+                    void refresh(true);
+                  }}
+                >
+                  关闭
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

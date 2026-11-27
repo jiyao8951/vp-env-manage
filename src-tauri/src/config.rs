@@ -6,6 +6,35 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tauri::Manager;
 
+/// 远端版本列表的数据源开关。官方源始终参与竞速并作为新鲜度基准，不可关闭；
+/// 这里只控制附加的预置镜像。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RemoteSources {
+    /// npmmirror（Node 二进制 + npm registry，与官方实时同步）
+    pub npmmirror: bool,
+    /// 清华 TUNA（仅 Node 二进制镜像）
+    pub tuna: bool,
+    /// 北外 BFSU（仅 Node 二进制镜像，TUNA 同源，实测与官方同步）
+    pub bfsu: bool,
+    /// 腾讯云（Node 二进制 + npm registry；Node 同步略滞后，registry 实时）
+    pub tencent: bool,
+    /// 华为云（Node 二进制 + npm registry；Node 同步略滞后，registry 实时）
+    pub huawei: bool,
+}
+
+impl Default for RemoteSources {
+    fn default() -> Self {
+        Self {
+            npmmirror: true,
+            tuna: true,
+            bfsu: false,
+            tencent: false,
+            huawei: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
@@ -18,6 +47,12 @@ pub struct Config {
     /// 窗口是否始终置顶，默认关闭
     #[serde(default)]
     pub always_on_top: bool,
+    /// 远端版本列表数据源配置
+    #[serde(default)]
+    pub remote_sources: RemoteSources,
+    /// 最近一次远端列表竞速获胜的数据源 id，下次竞速跑第一棒
+    #[serde(default)]
+    pub remote_preferred: Option<String>,
 }
 
 impl Default for Config {
@@ -26,6 +61,8 @@ impl Default for Config {
             vp_path: None,
             last_project_dir: None,
             always_on_top: false,
+            remote_sources: RemoteSources::default(),
+            remote_preferred: None,
         }
     }
 }
@@ -142,14 +179,37 @@ pub fn save_to(path: &Path, config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// 旧标识符（dev.flowdeck.app）对应的配置目录。应用改名前数据都在那里，
+/// 首次启动新标识符时若无配置，则把旧配置迁过来。
+fn legacy_config_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_data_dir().ok()?;
+    dir.parent().map(|parent| parent.join("dev.flowdeck.app").join("config.json"))
+}
+
 pub fn load(app: &tauri::AppHandle, store: &ConfigStore) -> Result<Config, String> {
     if let Some(cfg) = store.guard().clone() {
         return Ok(cfg);
     }
     let path = config_path(app)?;
     let cfg = load_from(&path)?;
+    // 新目录还没有配置时，尝试从旧标识符目录迁移（只在新配置不存在时进行，
+    // 迁移失败不影响启动，旧文件保持原样不动）
+    if !path.exists() {
+        if let Some(legacy) = legacy_config_path(app) {
+            if legacy.exists() {
+                if let Ok(old_cfg) = load_from(&legacy) {
+                    let _ = save_to(&path, &old_cfg);
+                    return Ok(store_insert(store, old_cfg));
+                }
+            }
+        }
+    }
+    Ok(store_insert(store, cfg))
+}
+
+fn store_insert(store: &ConfigStore, cfg: Config) -> Config {
     *store.guard() = Some(cfg.clone());
-    Ok(cfg)
+    cfg
 }
 
 pub fn save(app: &tauri::AppHandle, store: &ConfigStore, config: &Config) -> Result<(), String> {
@@ -186,7 +246,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "flowdeck-config-test-{}-{}-{}",
+            "envmanager-config-test-{}-{}-{}",
             tag,
             std::process::id(),
             std::time::SystemTime::now()

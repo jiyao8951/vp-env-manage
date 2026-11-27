@@ -1,6 +1,6 @@
 export type ThemeMode = "system" | "light" | "dark";
 
-const KEY = "flowdeck.theme";
+const KEY = "envmanager.theme";
 
 export function readThemeMode(): ThemeMode {
   try {

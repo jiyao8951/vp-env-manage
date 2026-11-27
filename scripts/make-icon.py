@@ -1,4 +1,4 @@
-"""生成 FlowDeck 源图标 (1024x1024 PNG)，供 `tauri icon` 派生各尺寸。
+"""生成 EnvManager 源图标 (1024x1024 PNG)，供 `tauri icon` 派生各尺寸。
 仅使用标准库：zlib + struct 手写 PNG 编码。
 """
 import math

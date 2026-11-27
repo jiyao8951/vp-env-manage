@@ -47,7 +47,7 @@ export default function ConfigRecovery({
                 <div>
                   <h2 className="page-title">配置文件无法读取</h2>
                   <p className="page-desc">
-                    为避免覆盖你的设置，FlowDeck 没有回退到空配置，也没有写入任何文件。
+                    为避免覆盖你的设置，EnvManager 没有回退到空配置，也没有写入任何文件。
                   </p>
                 </div>
               </div>
@@ -94,7 +94,7 @@ export default function ConfigRecovery({
                   <div className="recovery-step-title">手动修复（可选）</div>
                   <p className="recovery-step-desc">
                     在配置目录中修正 <code>config.json</code> 的 JSON
-                    语法后，回到这里点「重新加载」。 FlowDeck
+                    语法后，回到这里点「重新加载」。 EnvManager
                     在配置可用之前不会写盘，因此手动修改不会被覆盖。
                   </p>
                 </div>

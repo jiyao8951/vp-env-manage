@@ -1,9 +1,11 @@
 mod config;
 mod pin;
 mod vp;
+mod vpsync;
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use tauri::{Emitter, Manager};
 
@@ -33,8 +35,12 @@ fn load_config(
 fn save_config(
     app: tauri::AppHandle,
     store: tauri::State<'_, config::ConfigStore>,
-    config: config::Config,
+    mut config: config::Config,
 ) -> Result<(), String> {
+    // remote_preferred 由后端在竞速获胜时维护；前端整份保存配置时
+    // 可能带着启动时的旧值，这里沿用当前值，避免把刚记住的获胜源冲掉
+    let current = config::load(&app, &store)?;
+    config.remote_preferred = current.remote_preferred;
     config::save(&app, &store, &config)
 }
 
@@ -212,7 +218,8 @@ fn vp_resolve(vp_path: Option<String>) -> Result<String, String> {
 #[tauri::command]
 async fn vp_version(vp_path: Option<String>) -> Result<String, String> {
     let vp = vp::resolve(vp_path.as_deref())?;
-    tauri::async_runtime::spawn_blocking(move || vp::version(&vp))
+    // `vp --version` 实际输出是多行报告（首行 `vp v1.8.0`），调用方都只要纯版本号
+    tauri::async_runtime::spawn_blocking(move || vp::version(&vp).map(|raw| vp::clean_version(&raw)))
         .await
         .map_err(|e| format!("任务执行失败: {e}"))?
 }
@@ -246,9 +253,9 @@ async fn vp_probe(vp_path: Option<String>) -> Result<VpProbe, String> {
     .map_err(|e| format!("任务执行失败: {e}"))
 }
 
-/// 启动自检：确保 vp 存在且不低于 `vp::MIN_VERSION`（1.5.1）。
+/// 启动自检：确保 vp 存在且不低于 `vp::MIN_VERSION`（1.7.0）。
 /// `allow_mutation = false`（启动默认）只检测，不安装 / 不升级；
-/// 用户点击「自动安装 / 升级」时传 true。每一步通过 `flowdeck:vp-status` 事件推给前端。
+/// 用户点击「自动安装 / 升级」时传 true。每一步通过 `envmanager:vp-status` 事件推给前端。
 #[tauri::command]
 async fn vp_ensure(
     app: tauri::AppHandle,
@@ -278,12 +285,20 @@ async fn vp_env_current(
     let vp = vp::resolve(vp_path.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
         let dir = cwd.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
-        vp::run_json(
+        let (mut value, warnings) = vp::run_json_env_warnings(
             &vp,
             &["env".into(), "current".into(), "--json".into()],
             dir.as_deref(),
             vp::TIMEOUT_DEFAULT,
-        )
+            &[],
+        )?;
+        // 1.8.0 起非法 engines.node 等提示只出现在 stderr，这里带回前端展示
+        if !warnings.is_empty() {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("warnings".into(), serde_json::json!(warnings));
+            }
+        }
+        Ok(value)
     })
     .await
     .map_err(|e| format!("任务执行失败: {e}"))?
@@ -294,55 +309,136 @@ async fn vp_env_current(
 async fn vp_env_list(vp_path: Option<String>) -> Result<serde_json::Value, String> {
     let vp = vp::resolve(vp_path.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
-        vp::run_json(
+        let value = vp::run_json(
             &vp,
             &["env".into(), "list".into(), "--json".into()],
             None,
             vp::TIMEOUT_DEFAULT,
-        )
+        )?;
+        vp::validate_env_list(&value).map(|_| value)
     })
     .await
     .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
 /// `vp env list-remote [selector] [--lts] [--all] --json`
+/// 默认多数据源竞速（首个返回完整数据的源获胜）；`source` 指定单源，
+/// 供前端在镜像获胜后向官方源做新鲜度校验。
 #[tauri::command]
 async fn vp_env_list_remote(
+    app: tauri::AppHandle,
+    store: tauri::State<'_, config::ConfigStore>,
     vp_path: Option<String>,
     selector: Option<String>,
     lts: Option<bool>,
     all: Option<bool>,
+    source: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let cfg = config::load(&app, &store)?;
     let vp = vp::resolve(vp_path.as_deref())?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let sel = selector.clone();
+    let cfg_for_task = cfg.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let args = vp::env_list_remote_args(
-            selector.as_deref(),
+            sel.as_deref(),
             lts.unwrap_or(false),
             all.unwrap_or(false),
         );
-        vp::run_json(&vp, &args, None, vp::TIMEOUT_REMOTE)
+        let sources = vp::remote_sources(&cfg_for_task.remote_sources);
+        if let Some(id) = source.as_deref().filter(|s| !s.trim().is_empty()) {
+            let src = sources
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| format!("未知数据源: {id}"))?;
+            let value = vp::run_json_env(
+                &vp,
+                &args,
+                None,
+                vp::TIMEOUT_REMOTE,
+                &vp::source_env(src, sel.as_deref()),
+            )?;
+            return Ok::<_, String>((value, src.id.clone(), src.label.clone()));
+        }
+        let mut ordered: Vec<vp::RemoteSource> = sources
+            .into_iter()
+            .filter(|s| vp::source_applies(s, sel.as_deref()))
+            .collect();
+        // 上次获胜源跑第一棒，其余按预置顺序（官方始终参与，作为新鲜度基准）
+        if let Some(pref) = cfg_for_task.remote_preferred.as_deref() {
+            if let Some(pos) = ordered.iter().position(|s| s.id == pref) {
+                let preferred = ordered.remove(pos);
+                ordered.insert(0, preferred);
+            }
+        }
+        let winner = vp::race_json(&vp, &args, &ordered, sel.as_deref())?;
+        Ok::<_, String>((winner.value, winner.source_id, winner.source_label))
     })
     .await
-    .map_err(|e| format!("任务执行失败: {e}"))?
+    .map_err(|e| format!("任务执行失败: {e}"))??;
+
+    let (value, source_id, source_label) = result;
+    // 粘性记忆：下次竞速让这次的赢家先跑。基于最新配置改，避免覆盖竞速期间用户的设置变更
+    if cfg.remote_preferred.as_deref() != Some(source_id.as_str()) {
+        if let Ok(mut latest) = config::load(&app, &store) {
+            if latest.remote_preferred.as_deref() != Some(source_id.as_str()) {
+                latest.remote_preferred = Some(source_id.clone());
+                // 记忆失败不影响本次结果
+                let _ = config::save(&app, &store, &latest);
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "data": value,
+        "source": { "id": source_id, "label": source_label },
+    }))
 }
 
 /// `vp env install [spec]`（在项目目录执行）
 /// 不带 spec 时安装项目解析出的完整环境（Node + 包管理器）。
-/// 输出会按行推送 `flowdeck:env-phase`，前端据此展示 下载 / 解压 / 校验 阶段。
+/// 输出会按行推送 `envmanager:env-phase`，前端据此展示 下载 / 解压 / 校验 阶段。
 #[tauri::command]
 async fn vp_env_install(
     app: tauri::AppHandle,
+    store: tauri::State<'_, config::ConfigStore>,
     vp_path: Option<String>,
     spec: Option<String>,
     cwd: Option<String>,
+    remote_source: Option<String>,
 ) -> Result<String, String> {
+    let cfg = config::load(&app, &store)?;
     let vp = vp::resolve(vp_path.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = vp::try_lock_env()?;
         let args = vp::env_install_args(spec.as_deref());
+        // 下载源跟随远端列表：显式传入的获胜源优先，否则用粘性记忆的源，
+        // 避免「列表从镜像拉到了、安装却回官方源下载失败」
+        let source_id = remote_source
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(cfg.remote_preferred.as_deref());
+        let extra_env = match source_id {
+            Some(id) => vp::remote_sources(&cfg.remote_sources)
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| {
+                    // 裸版本 / node@… / lts 等视为 Node；pnpm@… 等视为包管理器；
+                    // 无 spec（安装整个项目环境）两类源都注入
+                    let selector = spec.as_deref().map(|s| {
+                        let name = s.split('@').next().unwrap_or("").to_lowercase();
+                        if matches!(name.as_str(), "pnpm" | "npm" | "yarn" | "bun") {
+                            name
+                        } else {
+                            "node".to_string()
+                        }
+                    });
+                    vp::source_env(s, selector.as_deref())
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
         let dir = cwd.filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let app_for_events = app.clone();
-        vp::run_with_progress(
+        vp::run_with_progress_env(
             &vp,
             &args,
             dir.as_deref(),
@@ -353,6 +449,7 @@ async fn vp_env_install(
                     serde_json::json!({ "phase": phase, "message": message }),
                 );
             },
+            &extra_env,
         )
     })
     .await
@@ -396,7 +493,28 @@ async fn vp_env_pin(
             no_install.unwrap_or(false),
         );
         let dir = PathBuf::from(cwd);
-        vp::run(&vp, &args, Some(dir.as_path()), vp::TIMEOUT_LONG)
+        let out = vp::run(&vp, &args, Some(dir.as_path()), vp::TIMEOUT_LONG)?;
+        // `vp env pin` 只写单一目标（如 packageManager）；这里把 package.json 中
+        // 已存在的其它同工具版本字段（devEngines / engines / volta / packageManager）
+        // 一并同步到固定值，保证固定后所有地方版本一致
+        let mut output = out;
+        match pin::sync_pin_fields(&dir, &specs) {
+            Ok(outcome) => {
+                if !outcome.changes.is_empty() {
+                    output.push_str("\n\n已同步 package.json 版本字段：");
+                    for line in pin::changes_as_lines(&outcome.changes) {
+                        output.push_str(&format!("\n  {line}"));
+                    }
+                }
+                for note in outcome.notes {
+                    output.push_str(&format!("\n\n{note}"));
+                }
+            }
+            Err(e) => {
+                output.push_str(&format!("\n\n警告：package.json 版本字段同步失败：{e}"));
+            }
+        }
+        Ok(output)
     })
     .await
     .map_err(|e| format!("任务执行失败: {e}"))?
@@ -525,6 +643,109 @@ fn pin_backup(app: tauri::AppHandle, files: Vec<String>) -> Result<pin::PinBacku
     pin::backup(&files, &root)
 }
 
+// ------------------------------------------------------- Vite+ 依赖同步
+
+/// 获取 vite-plus 远端版本列表（含各版本配套的 @voidzero-dev/vite-plus-core 版本）。
+/// vp CLI 没有对应查询命令，这里直连 registry（复用设置页镜像源配置，官方源兜底）
+#[tauri::command]
+async fn vpsync_versions(
+    app: tauri::AppHandle,
+    store: tauri::State<'_, config::ConfigStore>,
+) -> Result<vpsync::VpPlusVersions, String> {
+    let cfg = config::load(&app, &store)?;
+    tauri::async_runtime::spawn_blocking(move || vpsync::fetch_versions(&cfg.remote_sources))
+        .await
+        .map_err(|e| format!("任务执行失败: {e}"))?
+}
+
+/// 读取项目 package.json 中 vite-plus / vite / overrides.vite 的现状
+#[tauri::command]
+fn vpsync_state(cwd: String) -> Result<vpsync::VpPlusState, String> {
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        return Err("请先选择项目目录".to_string());
+    }
+    let dir = PathBuf::from(cwd);
+    if !dir.is_dir() {
+        return Err(format!("项目目录 {cwd} 不存在"));
+    }
+    vpsync::read_state(&dir)
+}
+
+/// 把项目同步到目标 vite-plus 版本：只更新已存在的 vite-plus / vite / overrides.vite，
+/// 其它依赖不动；写前备份，保持缩进 / 换行 / 键序
+#[tauri::command]
+async fn vpsync_apply(
+    app: tauri::AppHandle,
+    store: tauri::State<'_, config::ConfigStore>,
+    cwd: String,
+    version: String,
+) -> Result<String, String> {
+    let cfg = config::load(&app, &store)?;
+    let cwd = cwd.trim().to_string();
+    if cwd.is_empty() {
+        return Err("请先选择项目目录".to_string());
+    }
+    let dir = PathBuf::from(&cwd);
+    if !dir.is_dir() {
+        return Err(format!("项目目录 {cwd} 不存在"));
+    }
+    let version = version.trim().to_string();
+    if version.is_empty() {
+        return Err("请选择目标版本".to_string());
+    }
+    let root = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("获取应用数据目录失败: {e}"))?;
+    std::fs::create_dir_all(&root).map_err(|e| format!("创建应用数据目录失败: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        vpsync::apply(&dir, &version, &root, &cfg.remote_sources)
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
+    .map(|result| result.summary)
+}
+
+/// 在目标项目执行官方迁移 `vp migrate --no-interactive`（把未接入的项目切换到 Vite+）。
+/// 迁移本身（依赖改写 / 配置 / 锁文件）完全由 vp 官方完成，本应用只做调用与展示；
+/// 每一步输出通过 `envmanager:vp-status` 事件推给前端弹窗
+#[tauri::command]
+async fn vpsync_migrate(
+    app: tauri::AppHandle,
+    vp_path: Option<String>,
+    cwd: String,
+) -> Result<String, String> {
+    let vp = vp::resolve(vp_path.as_deref())?;
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        return Err("请先选择项目目录".to_string());
+    }
+    let dir = PathBuf::from(cwd);
+    if !dir.is_dir() {
+        return Err("项目目录不存在，请重新选择后再试。".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = vp::try_lock_env()?;
+        let args = vec!["migrate".to_string(), "--no-interactive".to_string()];
+        let app_for_events = app.clone();
+        vp::run_with_progress(
+            &vp,
+            &args,
+            Some(dir.as_path()),
+            vp::TIMEOUT_PROJECT,
+            &move |phase, message| {
+                let _ = app_for_events.emit(
+                    VP_STATUS_EVENT,
+                    serde_json::json!({ "phase": phase, "message": message }),
+                );
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {e}"))?
+}
+
 /// 取消当前运行中的 vp 命令（终止进程树并确认退出）
 #[tauri::command]
 fn vp_cancel() -> vp::CancelResult {
@@ -590,21 +811,19 @@ async fn env_path_audit(vp_path: Option<String>) -> Result<vp::PathAudit, String
         .map_err(|e| format!("任务执行失败: {e}"))?
 }
 
-/// `vp upgrade --check`：只检查 Vite+ 自身是否有新版本，不改环境
+/// Vite+ 自身版本统一检测（公共封装）：本地 `vp --version` + `vp upgrade --check` 结论，
+/// 官方检查解析不出结论时用 registry dist-tags 兜底；结论按「路径 + 本地版本」缓存。
+/// 系统页可更新按钮与项目页「系统 vp 是否最新」共用这一个数据源。
 #[tauri::command]
-async fn vp_upgrade_check(vp_path: Option<String>) -> Result<vp::UpgradeCheck, String> {
+async fn vp_self_check(
+    app: tauri::AppHandle,
+    store: tauri::State<'_, config::ConfigStore>,
+    vp_path: Option<String>,
+) -> Result<vp::VpSelfCheck, String> {
+    let cfg = config::load(&app, &store)?;
     let vp = vp::resolve(vp_path.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
-        let raw = match vp::run(
-            &vp,
-            &["upgrade".to_string(), "--check".to_string()],
-            None,
-            vp::TIMEOUT_REMOTE,
-        ) {
-            Ok(text) => text,
-            Err(e) => e,
-        };
-        Ok::<_, String>(vp::parse_upgrade_check(&raw))
+        Ok::<_, String>(vp::self_check(&vp, &cfg.remote_sources))
     })
     .await
     .map_err(|e| format!("任务执行失败: {e}"))?
@@ -617,21 +836,34 @@ async fn vp_upgrade_latest(
     vp_path: Option<String>,
 ) -> Result<String, String> {
     let vp = vp::resolve(vp_path.as_deref())?;
+    // 项目内副本不能自我升级（1.8.0 起 vp upgrade 只会打印安装命令），
+    // 与 vp_ensure 的引导保持一致：直接拒绝并给出安装全局 CLI 的指引
+    if vp::is_local_layout(&vp) {
+        return Err(format!(
+            "当前解析到的是项目内的 Vite+ 副本（{}），它不能自我升级。请安装全局 Vite+：irm https://vite.plus/ps1 | iex，然后重新检测。",
+            vp.display()
+        ));
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = vp::try_lock_env()?;
         let app_for_events = app.clone();
-        vp::run_with_progress(
+        let result = vp::run_with_progress(
             &vp,
             &["upgrade".to_string()],
             None,
-            vp::TIMEOUT_BOOTSTRAP,
+            vp::TIMEOUT_UPGRADE,
             &move |phase, message| {
                 let _ = app_for_events.emit(
                     VP_STATUS_EVENT,
                     serde_json::json!({ "phase": phase, "message": message }),
                 );
             },
-        )
+        );
+        // 升级成功后让统一检测的远端结论缓存失效，系统页 / 项目页下次重新核对
+        if result.is_ok() {
+            vp::invalidate_self_check();
+        }
+        result
     })
     .await
     .map_err(|e| format!("任务执行失败: {e}"))?
@@ -787,9 +1019,9 @@ async fn vp_env_exec(
 // ---------------------------------------------------- 窗口与单实例
 
 /// 启动自检 / 安装 / 升级 Vite+ 的步骤进度
-const VP_STATUS_EVENT: &str = "flowdeck:vp-status";
+const VP_STATUS_EVENT: &str = "envmanager:vp-status";
 /// 安装过程中的阶段进度（下载 / 解压 / 校验）
-const INSTALL_PHASE_EVENT: &str = "flowdeck:env-phase";
+const INSTALL_PHASE_EVENT: &str = "envmanager:env-phase";
 
 /// 唤出主窗口：二次启动时由单实例插件回调调用
 fn show_main(app: &tauri::AppHandle) {
@@ -864,12 +1096,19 @@ pub fn run() {
             let store = handle.state::<config::ConfigStore>();
             let cfg = config::load(&handle, &store).unwrap_or_default();
 
-            // 恢复「始终置顶」，按固定设计尺寸（必要时收缩到工作区）设置后再显示窗口，
-            // 避免首帧先以配置里的默认尺寸闪一下
+            // 恢复「始终置顶」，按固定设计尺寸（必要时收缩到工作区）设置。
+            // 窗口保持隐藏（tauri.conf.json 里 visible: false），等前端首帧
+            // 渲染完成后由前端调 show()，避免先闪一帧空白窗口；这里留一个
+            // 兜底：前端异常没能在 3 秒内显示窗口时强制显示，保证窗口不缺席。
             if let Some(w) = handle.get_webview_window("main") {
                 let _ = w.set_always_on_top(cfg.always_on_top);
                 apply_initial_window_size(&w);
-                let _ = w.show();
+                let fallback = w.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(3000));
+                    // 对已显示的窗口调用 show() 是无副作用的幂等操作
+                    let _ = fallback.show();
+                });
             }
 
             Ok(())
@@ -905,11 +1144,15 @@ pub fn run() {
             pin_inspect,
             pin_preview,
             pin_backup,
+            vpsync_versions,
+            vpsync_state,
+            vpsync_apply,
+            vpsync_migrate,
             vp_cancel,
             vp_doctor_report,
             vp_which_report,
             env_path_audit,
-            vp_upgrade_check,
+            vp_self_check,
             vp_upgrade_latest,
             vp_install_project,
             set_always_on_top,
@@ -917,7 +1160,7 @@ pub fn run() {
         ])
         .manage(config::ConfigStore::new())
         .build(tauri::generate_context!())
-        .expect("启动 FlowDeck 失败")
+        .expect("启动 EnvManager 失败")
         .run(|_app, event| {
             // 退出前结束仍在运行的 vp 子进程，避免“主进程已退出、子进程残留”
             if let tauri::RunEvent::Exit = event {

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import {
   envPathAudit,
   errText,
   openUrl,
+  vpCancel,
   vpEnvClean,
   vpEnvDefault,
   vpEnvInstall,
@@ -12,7 +14,13 @@ import {
   vpEnvMode,
   vpEnvSetup,
   vpEnvUninstall,
+  VP_STATUS_EVENT,
+  vpUpgrade,
+  vpSelfCheck,
+  vpVersion,
   type PathAudit,
+  type RemoteSourceInfo,
+  type VpSelfCheck,
   type VpEnsureResult,
   type VpInstalledItem,
   type VpListResult,
@@ -20,9 +28,10 @@ import {
   type VpRemoteResult,
   type VpStatusPayload,
 } from "../lib/api";
-import { displayVersion, groupByMajor } from "../lib/version";
+import { displayVersion, groupByMajor, parseSemver } from "../lib/version";
 import { isNodeSpec } from "../lib/spec";
 import {
+  REMOTE_RETRY_MS,
   REMOTE_SLOW_MS,
   SELECTORS,
   SkeletonRows,
@@ -31,6 +40,7 @@ import {
   clock,
   envRevision,
   filterNodeRemote,
+  isNewerRemote,
   readRemoteCache,
   readInstalledCache,
   sameSnapshot,
@@ -86,6 +96,7 @@ export default function SystemView({
   const [installed, setInstalled] = useState<VpListResult | null>(cached?.installed ?? null);
   const [pathAudit, setPathAudit] = useState<PathAudit | null>(cached?.pathAudit ?? null);
   const [remote, setRemote] = useState<VpRemoteResult | null>(null);
+  const [remoteSource, setRemoteSource] = useState<RemoteSourceInfo | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [lastLoadedAt, setLastLoadedAt] = useState<number | null>(cached?.at ?? null);
   const [envSection, setEnvSection] = useState<"installed" | "remote">("installed");
@@ -104,6 +115,154 @@ export default function SystemView({
   const resolved = ensure?.path ?? "";
   const version = ensure?.version ?? "";
   const ensureOk = !!ensure?.ok && !!ensure?.compliant;
+
+  /* ------------------------------------------------- Vite+ 自身更新检测与升级 */
+
+  // 后台静默检查 vp 是否有新版本（统一检测入口，远端结论后端 24h 缓存）；
+  // 失败不打扰用户，保持该行原样
+  const [upgradeCheck, setUpgradeCheck] = useState<VpSelfCheck | null>(null);
+  const updateCheckedFor = useRef("");
+  useEffect(() => {
+    if (!ensureOk || !version) return;
+    const key = `${vpPath ?? ""}|${version}`;
+    if (updateCheckedFor.current === key) return;
+    updateCheckedFor.current = key;
+    setUpgradeCheck(null);
+    let disposed = false;
+    void vpSelfCheck(vpPath)
+      .then((r) => {
+        if (!disposed) setUpgradeCheck(r);
+      })
+      .catch(() => {
+        /* 检查失败（网络 / 命令异常）时保持原样，不提示 */
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [ensureOk, version, vpPath]);
+
+  // 升级弹窗：流式展示 vp upgrade 的每一行输出，避免“转圈圈”式黑盒等待
+  const [upgraderOpen, setUpgraderOpen] = useState(false);
+  const [upgradeLines, setUpgradeLines] = useState<string[]>([]);
+  const [upgradeRunning, setUpgradeRunning] = useState(false);
+  const [upgradeStartedAt, setUpgradeStartedAt] = useState<number | null>(null);
+  const [upgradeCancelled, setUpgradeCancelled] = useState(false);
+  const [upgradeFinished, setUpgradeFinished] = useState<{
+    ok: boolean;
+    cancelled: boolean;
+    text: string;
+    newVersion: string | null;
+  } | null>(null);
+  const [upgradeStage, setUpgradeStage] = useState<VpStatusPayload | null>(null);
+  const upgradeLogRef = useRef<HTMLPreElement | null>(null);
+
+  // 弹窗打开期间订阅后端的逐行输出事件（与启动自检共用 VP_STATUS_EVENT）
+  useEffect(() => {
+    if (!upgraderOpen) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<VpStatusPayload>(VP_STATUS_EVENT, (e) => {
+      if (disposed || !e.payload?.message) return;
+      setUpgradeStage(e.payload);
+      setUpgradeLines((prev) => [...prev, e.payload.message]);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [upgraderOpen]);
+
+  // 新输出到达时自动滚到底部
+  useEffect(() => {
+    const el = upgradeLogRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [upgradeLines]);
+
+  const startUpgrade = async () => {
+    setUpgraderOpen(true);
+    setUpgradeLines([]);
+    setUpgradeFinished(null);
+    setUpgradeCancelled(false);
+    setUpgradeStage(null);
+    setUpgradeRunning(true);
+    setUpgradeStartedAt(Date.now());
+    try {
+      const out = await vpUpgrade(vpPath);
+      let newVersion: string | null = null;
+      try {
+        newVersion = await vpVersion(vpPath);
+      } catch {
+        /* 读不到新版本号时保持 null，仍按成功处理 */
+      }
+      setUpgradeFinished({ ok: true, cancelled: false, text: summarizeOp(out) || out, newVersion });
+      notify("success", "Vite+ 已更新", newVersion ? `已升级到 v${newVersion}` : undefined);
+      // 升级后清除旧的检查结果，关闭弹窗重新检测时按新版本再查一次
+      setUpgradeCheck(null);
+      updateCheckedFor.current = "";
+    } catch (e) {
+      const text = errText(e);
+      const cancelled = text.includes("取消");
+      setUpgradeFinished({ ok: false, cancelled, text, newVersion: null });
+      if (!cancelled) notify("error", "Vite+ 更新失败", text);
+    } finally {
+      setUpgradeRunning(false);
+      setUpgradeStartedAt(null);
+    }
+  };
+
+  const cancelUpgrade = async () => {
+    setUpgradeCancelled(true);
+    try {
+      await vpCancel();
+    } catch {
+      /* 取消请求本身失败时，等待超时或命令自然结束 */
+    }
+  };
+
+  const closeUpgrader = (recheck: boolean) => {
+    setUpgraderOpen(false);
+    if (recheck) onRecheck();
+  };
+
+  /** 解析到的 vp 是否为项目内副本（node_modules 等本地依赖）：
+   *  这类副本无法 `vp upgrade` 自我升级，不提供升级入口，后端同样会拒绝 */
+  const resolvedIsProjectCopy = !!pathAudit?.vp_candidates?.some(
+    (c) => c.primary && c.scope === "project",
+  );
+  /** 语义化比较：只有 latest 严格大于当前版本才提供升级入口。
+   *  防两类误判：registry 镜像滞后给出更旧的 latest、后端缓存里残留升级前的旧结论 */
+  const latestIsNewer = (latest: string | null, current: string | null): boolean => {
+    if (!latest || !current) return false;
+    const [amaj, amin, apat] = parseSemver(latest);
+    const [bmaj, bmin, bpat] = parseSemver(current);
+    if (amaj !== bmaj) return amaj > bmaj;
+    if (amin !== bmin) return amin > bmin;
+    return apat > bpat;
+  };
+  const updateAvailable =
+    !!upgradeCheck &&
+    !upgradeCheck.up_to_date &&
+    latestIsNewer(upgradeCheck.latest, upgradeCheck.current ?? version) &&
+    !upgradeRunning &&
+    !resolvedIsProjectCopy;
+  /** 两条通道都没拿到结论：官方文案解析失败且 registry 兜底也失败 */
+  const updateCheckUnavailable =
+    !!upgradeCheck &&
+    !upgradeCheck.latest &&
+    !upgradeCheck.up_to_date &&
+    !!upgradeCheck.check_error;
+
+  /** 手动重查（绕过「同一版本只查一次」的守卫），检查失败后给用户一条重试路径 */
+  const recheckUpdate = () => {
+    updateCheckedFor.current = "";
+    setUpgradeCheck(null);
+    void vpSelfCheck(vpPath)
+      .then((r) => setUpgradeCheck(r))
+      .catch(() => setUpgradeCheck(null));
+  };
 
   /* ------------------------------------------------------------ 数据读取 */
 
@@ -167,7 +326,7 @@ export default function SystemView({
 
   const remoteSeq = useRef(0);
   const remoteKeyRef = useRef<string | null>(null);
-  const remoteFailedKey = useRef<string | null>(null);
+  const remoteFailedRef = useRef<{ key: string; at: number } | null>(null);
   const remoteAtRef = useRef(0);
   const remoteKey = `${remoteSelector}|${ltsOnly ? 1 : 0}|${allRemote ? 1 : 0}`;
 
@@ -177,31 +336,59 @@ export default function SystemView({
       if (!force && remoteKeyRef.current === key && Date.now() - remoteAtRef.current < TTL_REMOTE) {
         return;
       }
-      if (!force && remoteFailedKey.current === key) return;
+      const failed = remoteFailedRef.current;
+      if (!force && failed && failed.key === key && Date.now() - failed.at < REMOTE_RETRY_MS) {
+        return;
+      }
       const seq = ++remoteSeq.current;
+      // 有本地缓存就先渲染（标注数据时间），再拉新数据，避免每次进页面都干等网络
+      const cached = readRemoteCache(key);
+      if (cached && remoteForKey !== key) {
+        setRemote(cached.data);
+        setRemoteSource(cached.source ?? null);
+        setRemoteCachedAt(cached.at);
+      }
       setLoadingRemote(true);
       setRemoteError(null);
       setRemoteStartedAt(Date.now());
       try {
-        const data = await vpEnvListRemote(vpPath, remoteSelector, ltsOnly, allRemote);
+        const env = await vpEnvListRemote(vpPath, remoteSelector, ltsOnly, allRemote);
         if (seq !== remoteSeq.current) return;
-        setRemote(data);
+        setRemote(env.data);
+        setRemoteSource(env.source);
         setRemoteForKey(key);
-        writeRemoteCache(key, data);
+        writeRemoteCache(key, env.data, env.source);
         remoteKeyRef.current = key;
         remoteAtRef.current = Date.now();
-        remoteFailedKey.current = null;
+        remoteFailedRef.current = null;
         setRemoteCachedAt(Date.now());
+        // 镜像获胜时向官方源做新鲜度校验：镜像可能同步滞后，官方更新就替换
+        if (env.source.id !== "official") {
+          void vpEnvListRemote(vpPath, remoteSelector, ltsOnly, allRemote, "official")
+            .then((official) => {
+              if (seq !== remoteSeq.current) return;
+              if (isNewerRemote(env.data, official.data, remoteSelector)) {
+                setRemote(official.data);
+                setRemoteSource(official.source);
+                writeRemoteCache(key, official.data, official.source);
+                setRemoteCachedAt(Date.now());
+              }
+            })
+            .catch(() => {
+              /* 官方源不可达时保留镜像数据 */
+            });
+        }
       } catch (e) {
         if (seq !== remoteSeq.current) return;
-        const cached = readRemoteCache(key);
-        if (cached) {
-          setRemote(cached.data);
-          setRemoteCachedAt(cached.at);
+        const fallback = readRemoteCache(key);
+        if (fallback) {
+          setRemote(fallback.data);
+          setRemoteSource(fallback.source ?? null);
+          setRemoteCachedAt(fallback.at);
         }
         setRemoteForKey(key);
         setRemoteError(errText(e));
-        remoteFailedKey.current = key;
+        remoteFailedRef.current = { key, at: Date.now() };
       } finally {
         if (seq === remoteSeq.current) {
           setLoadingRemote(false);
@@ -209,7 +396,7 @@ export default function SystemView({
         }
       }
     },
-    [vpPath, remoteKey, remoteSelector, ltsOnly, allRemote],
+    [vpPath, remoteKey, remoteSelector, ltsOnly, allRemote, remoteForKey],
   );
 
   const ops = useVpOps(notify, () => refresh(true));
@@ -242,7 +429,11 @@ export default function SystemView({
 
   const doInstall = async (spec: string): Promise<boolean> => {
     ops.setLastInstallSpec(spec);
-    const ok = await ops.runOp(`安装 ${spec}`, () => vpEnvInstall(spec, vpPath, null), summarizeOp);
+    const ok = await ops.runOp(
+      `安装 ${spec}`,
+      () => vpEnvInstall(spec, vpPath, null, remoteSource?.id),
+      summarizeOp,
+    );
     if (ok) {
       ops.setLastInstallSpec(null);
       void loadRemote(true);
@@ -359,7 +550,9 @@ export default function SystemView({
   const remoteToolLabel = SELECTORS.find((s) => s.id === remoteSelector)?.label ?? remoteSelector;
   // 已展示的数据与当前筛选不一致 → 正在切换工具 / 版本范围
   const remotePending =
-    envSection === "remote" && remoteForKey !== remoteKey && remoteFailedKey.current !== remoteKey;
+    envSection === "remote" &&
+    remoteForKey !== remoteKey &&
+    remoteFailedRef.current?.key !== remoteKey;
   const remoteSwitching = remotePending && !!remote;
 
   const head = (
@@ -457,7 +650,8 @@ export default function SystemView({
     return (
       <div className="list-row" key={`${selector}-${v}`}>
         <span className="v">{v}</span>
-        {item.current ? <span className="tag accent">当前</span> : null}
+        {/* 不展示 vp env list 的 current 标记：它按进程工作目录解析（可能命中某个项目的
+            pin），并不代表“整机当前”；系统页只认 default（全局默认）这一确定性标记 */}
         {item.default ? <span className="tag ok">系统默认</span> : null}
         <div className="row-actions">
           <button
@@ -517,7 +711,31 @@ export default function SystemView({
             <div className="detail-list">
               <div className="detail-row">
                 <span>Vite+ CLI</span>
-                <b>{version ? `v${version}` : "未就绪"}</b>
+                <span className="vp-cli-version">
+                  <b>{version ? `v${version}` : "未就绪"}</b>
+                  {updateAvailable ? (
+                    <button
+                      className="btn primary sm"
+                      title={
+                        upgradeCheck?.latest_source === "registry"
+                          ? "vp upgrade：官方检查本次不可用，最新版本取自 npm registry；升级会重新下载 / 安装组件，弹窗中可看到实时进度"
+                          : "vp upgrade：升级会重新下载 / 安装 npm、pnpm 等组件，耗时较长，弹窗中可看到实时进度"
+                      }
+                      onClick={() => void startUpgrade()}
+                    >
+                      可更新 · v{upgradeCheck!.latest}
+                    </button>
+                  ) : resolvedIsProjectCopy && !upgradeCheck?.up_to_date ? (
+                    <span className="muted small">解析到项目内副本，请安装全局 CLI 后再升级</span>
+                  ) : updateCheckUnavailable ? (
+                    <span className="muted small">
+                      暂时无法检查更新，可在命令行执行 vp upgrade
+                      <button className="btn ghost sm" onClick={recheckUpdate}>
+                        重试
+                      </button>
+                    </span>
+                  ) : null}
+                </span>
               </div>
               <div className="detail-row">
                 <span>托管 / Shim</span>
@@ -723,7 +941,7 @@ export default function SystemView({
                   value={remoteSelector}
                   onChange={(e) => {
                     setRemoteSelector(e.target.value);
-                    remoteFailedKey.current = null;
+                    remoteFailedRef.current = null;
                     remoteKeyRef.current = null;
                     if (e.target.value !== "node") setLtsOnly(false);
                   }}
@@ -759,6 +977,12 @@ export default function SystemView({
                   全部历史版本
                 </label>
                 <div className="spacer" />
+                {loadingRemote ? (
+                  <button className="btn ghost sm" onClick={() => void vpCancel()}>
+                    <Icon name="x" size={12} />
+                    取消
+                  </button>
+                ) : null}
                 <button
                   className="btn ghost sm"
                   onClick={() => void loadRemote(true)}
@@ -889,8 +1113,8 @@ export default function SystemView({
                 {envSection === "installed"
                   ? `刷新于 ${clock(lastLoadedAt)}`
                   : remoteCachedAt
-                    ? `数据时间 ${clock(remoteCachedAt)}`
-                    : "来源：vp env list-remote"}
+                    ? `数据时间 ${clock(remoteCachedAt)}${remoteSource ? ` · 来源：${remoteSource.label}` : ""}`
+                    : "来源：vp env list-remote（多源竞速）"}
               </span>
             </div>
           </section>
@@ -903,6 +1127,80 @@ export default function SystemView({
           />
         </div>
       </div>
+
+      {/* Vite+ 升级弹窗：全程流式展示 vp upgrade 输出，避免无反馈的长时间等待 */}
+      {upgraderOpen ? (
+        <div className="backdrop" role="dialog" aria-modal="true" aria-label="更新 Vite+">
+          <div className="modal lg vp-upgrade-modal">
+            <div className="modal-head">
+              <div>
+                <h3 className="modal-title">更新 Vite+</h3>
+                <p className="modal-desc">
+                  正在执行 <code>vp upgrade</code>：会重新下载 / 安装 Node、npm、pnpm 等组件，
+                  视网络情况可能持续几分钟到十几分钟，可随时取消。
+                </p>
+              </div>
+            </div>
+            <div className="modal-body">
+              {upgradeRunning ? (
+                <OperationProgress
+                  label="vp upgrade"
+                  startedAt={upgradeStartedAt}
+                  onCancel={() => void cancelUpgrade()}
+                  cancelled={upgradeCancelled}
+                  stage={
+                    upgradeStage
+                      ? { phase: upgradeStage.phase, message: upgradeStage.message }
+                      : null
+                  }
+                />
+              ) : upgradeFinished ? (
+                <div className={`vp-upgrade-result ${upgradeFinished.ok ? "ok" : "warn"}`}>
+                  {upgradeFinished.ok
+                    ? `更新完成${upgradeFinished.newVersion ? `，当前版本 v${upgradeFinished.newVersion}` : ""}。`
+                    : upgradeFinished.cancelled
+                      ? "已取消更新。"
+                      : "更新失败，可查看下方输出定位原因。"}
+                </div>
+              ) : null}
+              <pre
+                className={
+                  upgradeLines.length ? "console vp-upgrade-log" : "console empty vp-upgrade-log"
+                }
+                ref={upgradeLogRef}
+              >
+                {upgradeLines.length
+                  ? upgradeLines.join("\n")
+                  : upgradeRunning
+                    ? "正在连接 registry，等待 vp upgrade 输出…"
+                    : "暂无输出"}
+              </pre>
+            </div>
+            <div className="modal-foot">
+              <div className="modal-foot-side">
+                <button
+                  className="btn ghost sm"
+                  disabled={!upgradeLines.length}
+                  onClick={() =>
+                    void navigator.clipboard?.writeText(upgradeLines.join("\n")).catch(() => {})
+                  }
+                >
+                  复制日志
+                </button>
+              </div>
+              {upgradeRunning ? null : upgradeFinished?.ok ? (
+                <button className="btn primary" onClick={() => closeUpgrader(true)}>
+                  重新检测并关闭
+                </button>
+              ) : (
+                <button className="btn" onClick={() => closeUpgrader(false)}>
+                  关闭
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

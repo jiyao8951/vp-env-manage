@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// FlowDeck 一键打包：构建裸 exe，并把唯一的产物放到 dist-release/FlowDeck.exe
+// EnvManager 一键打包：构建裸 exe，并把唯一的产物放到 dist-release/EnvManager.exe
 //
 // 用法：bun run package / bun run tauri:build（或 bun scripts/package.ts）
 //
@@ -23,8 +23,8 @@ import {
 import { delimiter, join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dirname, "..");
-const APP_NAME = "FlowDeck";
-const BIN_NAME = "flowdeck";
+const APP_NAME = "EnvManager";
+const BIN_NAME = "envmanager";
 const EXE_EXT = process.platform === "win32" ? ".exe" : "";
 const DIST = join(ROOT, "dist-release");
 const BUILT_EXE = join(ROOT, "src-tauri", "target", "release", `${BIN_NAME}${EXE_EXT}`);

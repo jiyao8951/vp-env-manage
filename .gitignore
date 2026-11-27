@@ -13,11 +13,26 @@ src-tauri/gen/schemas/
 .scripts/
 
 # 编辑器 / 工具
-.workbuddy-ai/
-.workbuddy/
+/package-lock.json
+/yarn.lock
+/pnpm-lock.yaml
+/bun.lockb
 /bun.lock
+/components.d.ts
+.scannerwork
+.vscode
+.qodo
+.workbuddy
+.workbuddy-ai
+
 
 # 日志与临时文件
 *.log
 .DS_Store
 Thumbs.db
+
+### IntelliJ IDEA ###
+.idea
+*.iws
+*.iml
+*.ipr

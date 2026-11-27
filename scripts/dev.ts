@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// FlowDeck 开发启动器：先确认没有已在运行的实例 → 动态选端口 → 起 Vite → 用临时 config
+// EnvManager 开发启动器：先确认没有已在运行的实例 → 动态选端口 → 起 Vite → 用临时 config
 // 覆盖 devUrl → 起 tauri dev。
 //
 // 用法：bun run tauri:dev（= bun scripts/dev.ts）
@@ -69,10 +69,10 @@ interface ExistingInstance {
 
 /** 一次 PowerShell 查询同时给出两条线索：本项目的应用进程、1520 起端口段里属于本仓库的 Vite */
 const DETECT_SCRIPT = `
-$repo = $env:FLOWDECK_REPO_ROOT
-$devExe = [System.IO.Path]::GetFullPath((Join-Path $repo 'src-tauri\\target\\debug\\flowdeck.exe'))
-$pkgExe = [System.IO.Path]::GetFullPath((Join-Path $repo 'dist-release\\FlowDeck.exe'))
-foreach ($p in @(Get-Process -Name flowdeck -ErrorAction SilentlyContinue)) {
+$repo = $env:ENVMANAGER_REPO_ROOT
+$devExe = [System.IO.Path]::GetFullPath((Join-Path $repo 'src-tauri\\target\\debug\\envmanager.exe'))
+$pkgExe = [System.IO.Path]::GetFullPath((Join-Path $repo 'dist-release\\EnvManager.exe'))
+foreach ($p in @(Get-Process -Name envmanager -ErrorAction SilentlyContinue)) {
   $path = $null
   try { $path = $p.Path } catch { }
   if ($path -and ($path -ieq $devExe -or $path -ieq $pkgExe)) {
@@ -105,7 +105,7 @@ function detectExistingInstance(): ExistingInstance {
     {
       encoding: "utf8",
       timeout: 15_000,
-      env: { ...process.env, FLOWDECK_REPO_ROOT: ROOT },
+      env: { ...process.env, ENVMANAGER_REPO_ROOT: ROOT },
     },
   );
   if (result.status !== 0 || !result.stdout) return empty;
@@ -134,7 +134,7 @@ const ACTIVATE_SCRIPT = `
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
-public class FlowDeckWindow {
+public class EnvManagerWindow {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
     [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr hWnd, out int ownerPid);
@@ -161,14 +161,14 @@ public class FlowDeckWindow {
     }
 }
 '@
-if (-not [FlowDeckWindow]::Find([int]$env:FLOWDECK_PID)) { 'activated=False reason=no-window'; exit 0 }
-$h = [FlowDeckWindow]::Best
-[FlowDeckWindow]::ShowWindow($h, 9) | Out-Null
-$ok = [FlowDeckWindow]::SetForegroundWindow($h)
+if (-not [EnvManagerWindow]::Find([int]$env:ENVMANAGER_PID)) { 'activated=False reason=no-window'; exit 0 }
+$h = [EnvManagerWindow]::Best
+[EnvManagerWindow]::ShowWindow($h, 9) | Out-Null
+$ok = [EnvManagerWindow]::SetForegroundWindow($h)
 if (-not $ok) {
   try {
     $shell = New-Object -ComObject WScript.Shell
-    $ok = $shell.AppActivate([int]$env:FLOWDECK_PID)
+    $ok = $shell.AppActivate([int]$env:ENVMANAGER_PID)
   } catch { }
 }
 'activated=' + $ok + ' hwnd=' + $h.ToInt64()
@@ -187,7 +187,7 @@ function activateExistingWindow(pid: number): ActivateResult {
     {
       encoding: "utf8",
       timeout: 15_000,
-      env: { ...process.env, FLOWDECK_PID: String(pid) },
+      env: { ...process.env, ENVMANAGER_PID: String(pid) },
     },
   );
   const output = (result.stdout ?? "").trim();
@@ -203,7 +203,7 @@ function ensureSingleInstance(): void {
 
   if (existing.apps.length > 0) {
     const app = existing.apps[0];
-    const title = app.title || "FlowDeck";
+    const title = app.title || "EnvManager";
     const activated = activateExistingWindow(app.pid);
     if (activated.ok) {
       console.log(`==> 程序已在运行：PID ${app.pid}，窗口「${title}」，已切到前台`);
@@ -213,7 +213,7 @@ function ensureSingleInstance(): void {
     console.error(
       `!! 程序已在运行：PID ${app.pid}，窗口「${title}」，但自动切到前台失败（${activated.reason}）`,
     );
-    console.error("   请从任务栏或已打开的窗口切换到 FlowDeck；本次不会启动新实例");
+    console.error("   请从任务栏或已打开的窗口切换到 EnvManager；本次不会启动新实例");
     process.exit(2);
   }
 
@@ -236,7 +236,7 @@ interface ViteRun {
 function startVite(port: number): ViteRun {
   const child = spawn(process.execPath, ["run", "dev"], {
     cwd: ROOT,
-    env: { ...process.env, FLOWDECK_DEV_PORT: String(port) },
+    env: { ...process.env, ENVMANAGER_DEV_PORT: String(port) },
     // stdin 继承；stdout/stderr 转接出来，同时扫描就绪行
     stdio: ["inherit", "pipe", "pipe"],
     detached: process.platform !== "win32",
@@ -334,7 +334,7 @@ async function main() {
   console.log(`==> 拉起 tauri dev，devUrl 同步指向 ${port}`);
 
   // 单文件覆盖配置：带 pid 避免并发实例互相覆盖，退出时删除，不留临时目录
-  const overlay = join(tmpdir(), `flowdeck-tauri-dev-${process.pid}.json`);
+  const overlay = join(tmpdir(), `envmanager-tauri-dev-${process.pid}.json`);
   writeFileSync(
     overlay,
     JSON.stringify(

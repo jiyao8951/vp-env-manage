@@ -96,7 +96,8 @@ select {
   flex: 0 0 auto;
   position: relative;
   z-index: 5;
-  backdrop-filter: blur(18px) saturate(150%);
+  /* 不用 backdrop-filter：标题栏与内容区布局上不重叠，背后只有静态 body 渐变，
+     模糊对视觉几乎无贡献，却常年占用一层全宽 GPU 模糊通道 */
 }
 
 .tb-left {
@@ -216,6 +217,7 @@ select {
 /* 左侧导航轨：图标 + 短标签，常驻窗口左缘 */
 
 .rail {
+  position: relative;
   width: var(--rail-w);
   flex: 0 0 var(--rail-w);
   background: linear-gradient(180deg, rgba(249, 250, 254, 0.96) 0%, rgba(244, 246, 252, 0.96) 100%);
@@ -260,16 +262,16 @@ select {
     inset 0 0 0 1px rgba(79, 70, 229, 0.13);
 }
 
-.rail-item.active::before {
-  content: "";
+/* 激活指示条：单个滑块跟随当前导航项（top 由 JS 按实际位置测量），
+   代替原先每个按钮各画一根的静态竖条，切换页面时平滑滑过去 */
+.rail-thumb {
   position: absolute;
-  left: -7px;
-  top: 50%;
+  left: 1px; /* rail 左内边距 8px，指示条向左外扩 7px，与旧版 .active::before 位置一致 */
   width: 3px;
   height: 20px;
-  transform: translateY(-50%);
   border-radius: 0 3px 3px 0;
   background: linear-gradient(180deg, #6366f1 0%, #06b6d4 100%);
+  transition: top 0.28s var(--ease-standard);
 }
 
 .rail-icon {
@@ -2892,6 +2894,43 @@ button:focus-visible,
   line-height: 1.6;
 }
 
+/* ------------------------------------------------ 项目页未选目录遮罩 */
+
+/* 主体包裹层：继承 .project-fixed 的「flex 列 + 8px 间距 + 高度约束」，
+   否则内部 page-split 拿不到可用高度，右侧会溢出被裁切且无法内部滚动 */
+.project-body {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 遮罩时底层内容只保留布局轮廓，压暗且不可交互，避免误点与误导 */
+.project-body.is-masked > *:not(.project-mask) {
+  filter: saturate(0.4) opacity(0.45);
+  pointer-events: none;
+  user-select: none;
+}
+
+.project-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 26px 16px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  backdrop-filter: blur(6px);
+  text-align: center;
+}
+
 .empty-state-actions {
   display: flex;
   flex-wrap: wrap;
@@ -5012,9 +5051,9 @@ details.panel[open] > summary.panel-head {
 
 /* ------------------------------- 项目页 ------------------------------- */
 
-/* 右侧信息卡保持紧凑，避免被拉高后卡片内部出现大片空白 */
+/* 右侧信息卡按内容高度排布，卡片之间留出间距；整栏超出时局部滚动，不撑出页面滚动条 */
 .project-fixed .split-side {
-  gap: 8px;
+  gap: 10px;
 }
 
 .project-fixed .split-side > .panel {
@@ -5144,8 +5183,8 @@ body {
 .titlebar {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.9) 0%, rgba(248, 250, 255, 0.72) 100%);
   border-bottom-color: rgba(219, 226, 241, 0.85);
-  backdrop-filter: blur(22px) saturate(180%);
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.8);
+  /* 同浅色主题：去掉 backdrop-filter，背后只有静态 body 渐变 */
 }
 
 .tb-title {
@@ -5176,7 +5215,6 @@ body {
 .rail {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.78) 0%, rgba(246, 248, 255, 0.6) 100%);
   border-right-color: rgba(219, 226, 241, 0.85);
-  backdrop-filter: blur(20px) saturate(170%);
   gap: 6px;
   padding-top: 14px;
 }
@@ -5987,6 +6025,65 @@ input[type="checkbox"] {
   }
 }
 
+/* 窗口入场：窗口在前端首帧渲染完成后才显示（tauri.conf.json visible: false），
+   配合这组动画让程序「浮现」而不是闪现 */
+@keyframes fd-window-in {
+  from {
+    opacity: 0;
+    transform: scale(0.972);
+  }
+}
+
+/* 关闭退场：html 上加 .app-closing 后播淡出，动画结束后由 JS 销毁窗口 */
+@keyframes fd-window-out {
+  to {
+    opacity: 0;
+    transform: scale(0.975);
+  }
+}
+
+.shell {
+  animation: fd-window-in 0.42s var(--ease-out) backwards;
+}
+
+.app-closing .shell {
+  animation: fd-window-out 0.2s ease-in forwards;
+}
+
+/* 页面切换：沿导航顺序的方向感横移（前进从右侧进，后退从左侧进）。
+   首次入场仍走上面的 fd-page-in（data-switch="false"） */
+@keyframes fd-page-switch {
+  from {
+    opacity: 0;
+    transform: translateX(var(--page-dx, 18px));
+  }
+}
+
+.content-env[data-switch="true"] .page-head,
+.content-env[data-switch="true"] .env-view {
+  animation: fd-page-switch 0.28s var(--ease-out) backwards;
+}
+
+.content-env.dir-forward {
+  --page-dx: 18px;
+}
+
+.content-env.dir-back {
+  --page-dx: -18px;
+}
+
+/* 标题栏副标题随页面切换重播一次淡入 */
+@keyframes fd-sub-in {
+  from {
+    opacity: 0;
+    transform: translateX(6px);
+  }
+}
+
+.tb-sub {
+  animation: fd-sub-in 0.24s var(--ease-out) backwards;
+}
+
 .content .page-head,
 .content .env-view {
   animation: fd-page-in 0.34s var(--ease-out) backwards;
@@ -6037,8 +6134,13 @@ input[type="checkbox"] {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .shell,
+  .app-closing .shell,
+  .tb-sub,
   .content .page-head,
   .content .env-view,
+  .content-env[data-switch="true"] .page-head,
+  .content-env[data-switch="true"] .env-view,
   .status-cards > *,
   .list-scroll > .major-group,
   .list-row,
@@ -6046,6 +6148,10 @@ input[type="checkbox"] {
   .modal,
   .screen-warn-card {
     animation: none !important;
+  }
+
+  .rail-thumb {
+    transition: none;
   }
 
   .btn:hover:not(:disabled),
@@ -6522,4 +6628,51 @@ input[type="checkbox"] {
 
 :root[data-theme="dark"] .load-strip-note {
   color: #8e99b5;
+}
+
+/* ---------------------------------------------------------------- 系统页 · Vite+ 更新 */
+
+/* 系统信息里「Vite+ CLI」行：版本号 + 可更新按钮 */
+.vp-cli-version {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* 升级弹窗左侧操作（复制日志）推到最左 */
+.vp-upgrade-modal .modal-foot-side {
+  margin-right: auto;
+}
+
+/* 升级弹窗：固定高度的实时日志区，输出自动滚动到底部 */
+.vp-upgrade-modal .console.vp-upgrade-log {
+  height: 300px;
+  overflow-y: auto;
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+}
+
+.vp-upgrade-result {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  font-size: var(--fs-sm);
+}
+
+.vp-upgrade-result.ok {
+  background: var(--ok-soft, rgba(47, 178, 104, 0.12));
+  color: var(--ok, #2d8f57);
+}
+
+.vp-upgrade-result.warn {
+  background: var(--warn-soft, rgba(214, 157, 27, 0.12));
+  color: var(--warn, #9a6c0a);
 }

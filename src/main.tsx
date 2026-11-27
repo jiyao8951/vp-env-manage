@@ -1,5 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App";
 import { applyTheme, readThemeMode } from "./lib/theme";
 import "./styles.css";
@@ -15,3 +16,18 @@ createRoot(el).render(
     <App />
   </StrictMode>,
 );
+
+// 窗口初始隐藏（tauri.conf.json 里 visible: false）：等首帧渲染完成后再显示，
+// 避免打开程序时先闪现一帧空白窗口。连跑两次 rAF 确保内容已经上屏；
+// 前端异常没能走到这里时，Rust 侧的 3s 兜底会强制显示窗口。
+requestAnimationFrame(() => {
+  requestAnimationFrame(() => {
+    try {
+      void getCurrentWindow()
+        .show()
+        .catch(() => undefined);
+    } catch {
+      /* 非 Tauri 环境（纯浏览器预览）忽略 */
+    }
+  });
+});

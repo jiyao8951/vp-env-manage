@@ -84,11 +84,14 @@ export default function TitleBar({ subtitle, alwaysOnTop, onToggleAlwaysOnTop }:
         <div className="tb-logo">
           <LogoMark size={22} />
         </div>
-        <span className="tb-title">FlowDeck</span>
+        <span className="tb-title">EnvManager</span>
         {subtitle ? (
           <>
             <span className="tb-sep" aria-hidden="true" />
-            <span className="tb-sub">{subtitle}</span>
+            {/* key 随副标题变化，切换页面时重播一次淡入 */}
+            <span className="tb-sub" key={subtitle}>
+              {subtitle}
+            </span>
           </>
         ) : null}
       </div>
@@ -115,9 +118,9 @@ export default function TitleBar({ subtitle, alwaysOnTop, onToggleAlwaysOnTop }:
         </button>
         <button
           className="tb-btn close"
-          title="退出 FlowDeck"
+          title="退出 EnvManager"
           onClick={() => void win.close()}
-          aria-label="退出 FlowDeck"
+          aria-label="退出 EnvManager"
         >
           <Icon d="M0.9 0.9 L9.1 9.1 M9.1 0.9 L0.9 9.1" size={12} />
         </button>

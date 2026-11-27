@@ -1,4 +1,4 @@
-/** FlowDeck 的品牌图形：三层递进的「卡片」，与应用图标保持一致 */
+/** EnvManager 的品牌图形：三层递进的「卡片」，与应用图标保持一致 */
 export function FlowGlyph({ size = 14 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">

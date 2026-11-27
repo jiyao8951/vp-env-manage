@@ -4,7 +4,7 @@ import { DEV_PORT_START } from "./scripts/dev-port.ts";
 
 const host = process.env.TAURI_DEV_HOST;
 /** 开发端口：scripts/dev.ts 动态探测后经环境变量传入；单独跑 bun run dev 时回落到起始端口 */
-const devPort = Number(process.env.FLOWDECK_DEV_PORT) || DEV_PORT_START;
+const devPort = Number(process.env.ENVMANAGER_DEV_PORT) || DEV_PORT_START;
 
 // https://vite.dev/config/
 export default defineConfig({

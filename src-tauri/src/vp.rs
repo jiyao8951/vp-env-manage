@@ -33,14 +33,20 @@ pub const TIMEOUT_REMOTE: Duration = Duration::from_secs(60);
 pub const TIMEOUT_LONG: Duration = Duration::from_secs(300);
 /// 安装 / 升级 vp 本身可能包含完整 Node 运行时与依赖下载，给足时间
 pub const TIMEOUT_BOOTSTRAP: Duration = Duration::from_secs(900);
+/// `vp upgrade` 会重装 npm / pnpm / Yarn / Bun 等一整套组件，慢网络下可能超过 15 分钟；
+/// 桌面端升级弹窗全程流式展示输出，用户可见进度并随时可取消，因此放宽到 30 分钟
+pub const TIMEOUT_UPGRADE: Duration = Duration::from_secs(1800);
 /// `vp install`：按项目 package.json 安装依赖，可能包含编译，给 10 分钟
 pub const TIMEOUT_PROJECT: Duration = Duration::from_secs(600);
 
 /// 环境模块要求的最低 Vite+ 版本：1.5.0 起 `vp env doctor` 发现问题会以退出码 1 结束，
 /// 客户端据此判定健康状态；1.5.1 修复了 `vp env use` / dist-tag 查询的 shell 注入
-/// （GHSA-p79r-mf8q-r78h，高危），本客户端正是该命令族的入口，因此要求 ≥ 1.5.1。
-pub const MIN_VERSION: &str = "1.5.1";
-const MIN_VERSION_TUPLE: (u64, u64, u64) = (1, 5, 1);
+/// （GHSA-p79r-mf8q-r78h，高危），本客户端正是该命令族的入口。
+/// 1.7.0 是本客户端的验证基线：`vp upgrade` 的回滚 / 并发互斥修复落地，类型检查改用 tsrs，
+/// `vp env pin` / `exec` / `use` 支持 `lts/*` 一类选择器；更低版本与本客户端验证过的行为
+/// 不再一致，因此下限提到 ≥ 1.7.0。
+pub const MIN_VERSION: &str = "1.7.0";
+const MIN_VERSION_TUPLE: (u64, u64, u64) = (1, 7, 0);
 
 /// 环境操作互斥：install / uninstall / pin / default / clean / setup 等
 /// 会改环境的命令共用一把锁，重复操作直接拒绝，避免并发写同一个安装目录。
@@ -93,13 +99,21 @@ impl EnsureResult {
     }
 }
 
-/// 从 `vp --version` 的输出里取出干净的版本号，例如 `vp v1.4.0` → `1.4.0`
+/// 从 `vp --version` 的输出里取出干净的版本号，例如 `vp v1.4.0` → `1.4.0`。
+///
+/// 取首行里**第一个**能完整解析为 semver 的 token，而不是「最后一个数字开头的 token」：
+/// 后者在首行追加了环境信息时会误取，例如 `vp v1.9.0 (node v26.13.1)` 会得到 `26.13.1`。
 pub fn clean_version(text: &str) -> String {
     let line = text
         .lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("")
         .trim();
+    if let Some(v) = semver_token(line) {
+        return v;
+    }
+    // 兜底：首行没有完整 semver（如两段的 `vp v1.4`）时，沿用「最后一个数字开头的 token」，
+    // 保证两段版本仍可用；完全不像版本时返回原文本，让上层 parse_version 得到 None
     line.split_whitespace()
         .rev()
         .find(|t| {
@@ -111,6 +125,22 @@ pub fn clean_version(text: &str) -> String {
         .unwrap_or(line)
         .trim_start_matches('v')
         .to_string()
+}
+
+/// 在文本中按出现顺序找第一个可解析为 semver 的 token（允许 `v` 前缀）。
+/// 只接受至少 `major.minor` 两段，避免把 `node v26` 这类单段数字当成 CLI 版本。
+fn semver_token(line: &str) -> Option<String> {
+    line.split(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '=')
+    })
+    .filter(|t| !t.is_empty())
+    .find_map(|t| {
+        let t = t.trim_start_matches('v');
+        if t.split('.').count() < 2 || !t.chars().next()?.is_ascii_digit() {
+            return None;
+        }
+        semver::Version::parse(t).ok().map(|v| v.to_string())
+    })
 }
 
 /// 解析主 / 次 / 补丁号；缺少的部分按 0 处理
@@ -131,6 +161,12 @@ pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 
 pub fn is_supported(text: &str) -> bool {
     parse_version(text).is_some_and(|v| v >= MIN_VERSION_TUPLE)
+}
+
+/// 语义化比较（主 / 次 / 补丁）；任一方无法解析时返回 None，由调用方决定降级策略。
+/// 统一用它替代字符串相等比较：`1.10.0` 与 `1.8.0`、`1.9.0+build` 与 `1.9.0` 都不会误判。
+pub fn cmp_version(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    Some(parse_version(a)?.cmp(&parse_version(b)?))
 }
 
 /// 判断 `--version` 输出是否真的来自 Vite+，而不是别的恰好也打印版本号的程序。
@@ -581,7 +617,9 @@ fn effective_path_dirs() -> Vec<PathBuf> {
 }
 
 /// 是否位于项目本地依赖布局（node_modules/.bin、.pnpm、.yarn 等）
-fn is_local_layout(path: &Path) -> bool {
+/// vp 是否解析到了项目内副本（node_modules 等本地依赖目录）。
+/// 1.8.0 起这类副本无法 `vp upgrade` 自我升级，前端与后端都需要据此停用升级入口。
+pub fn is_local_layout(path: &Path) -> bool {
     let text = format!("\\{}", normalize_path_key(path));
     text.contains("\\node_modules\\") || text.contains("\\.pnpm\\") || text.contains("\\.yarn\\")
 }
@@ -969,14 +1007,15 @@ pub fn audit_path(vp: &Path) -> PathAudit {
     audit
 }
 
-/// 当前正在运行的 vp 子进程 pid（环境操作已被 ENV_OP_LOCK 串行化，最多一个）
-static RUNNING_PID: Mutex<Option<u32>> = Mutex::new(None);
+/// 当前正在运行的 vp 子进程 pid 组。普通命令最多一个；
+/// 远端列表竞速时是多个并行子进程，取消 / 退出清理需要全部终止。
+static RUNNING_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// 用户点击取消后置位，运行循环会终止进程树并如实返回。
 static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
 
-fn set_running(pid: Option<u32>) {
-    if let Ok(mut guard) = RUNNING_PID.lock() {
-        *guard = pid;
+fn set_running(pids: Vec<u32>) {
+    if let Ok(mut guard) = RUNNING_PIDS.lock() {
+        *guard = pids;
     }
 }
 
@@ -1011,36 +1050,49 @@ pub struct CancelResult {
     pub message: String,
 }
 
-/// 取消当前正在运行的 vp 命令：置位取消标志并终止进程树，随后确认退出。
+/// 取消当前正在运行的 vp 命令：置位取消标志并终止全部进程树，随后确认退出。
+/// 竞速场景下会同时终止所有并行子进程。
 pub fn cancel_current() -> CancelResult {
     CANCEL_FLAG.store(true, Ordering::SeqCst);
-    let pid = RUNNING_PID.lock().ok().and_then(|g| *g);
-    let Some(pid) = pid else {
+    let pids = RUNNING_PIDS.lock().map(|g| g.clone()).unwrap_or_default();
+    if pids.is_empty() {
         return CancelResult {
             cancelled: false,
             pid: None,
             exited: true,
             message: "当前没有正在运行的 vp 命令。".to_string(),
         };
-    };
-    let killed = kill_tree(pid);
-    let mut exited = !process_alive(pid);
-    for _ in 0..15 {
-        if exited {
-            break;
-        }
-        thread::sleep(Duration::from_millis(200));
-        exited = !process_alive(pid);
     }
+    let mut killed_all = true;
+    let mut exited_all = true;
+    for &pid in &pids {
+        let killed = kill_tree(pid);
+        let mut exited = !process_alive(pid);
+        for _ in 0..15 {
+            if exited {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+            exited = !process_alive(pid);
+        }
+        killed_all &= killed;
+        exited_all &= exited;
+    }
+    let first = pids[0];
     CancelResult {
-        cancelled: killed,
-        pid: Some(pid),
-        exited,
-        message: if exited {
-            format!("已终止进程树（PID {pid}），确认已退出。")
+        cancelled: killed_all,
+        pid: Some(first),
+        exited: exited_all,
+        message: if exited_all {
+            if pids.len() > 1 {
+                format!("已终止 {} 个并行进程树，确认全部退出。", pids.len())
+            } else {
+                format!("已终止进程树（PID {first}），确认已退出。")
+            }
         } else {
             format!(
-                "已请求终止（PID {pid}），但进程仍在运行；请稍后用任务管理器确认，避免重复执行。"
+                "已请求终止（PID {first} 等 {} 个进程），但仍有进程在运行；请稍后用任务管理器确认，避免重复执行。",
+                pids.len()
             )
         },
     }
@@ -1095,6 +1147,7 @@ impl CmdOutput {
 }
 
 /// 执行一条命令：边读边收集输出，支持取消与超时；`sink` 用于推送阶段进度。
+/// `extra_env` 用于注入数据源镜像等按进程生效的环境变量。
 fn run_core(
     program: &Path,
     args: &[String],
@@ -1102,6 +1155,7 @@ fn run_core(
     timeout: Duration,
     label: &str,
     sink: Option<&dyn Fn(&str, &str)>,
+    extra_env: &[(String, String)],
 ) -> Result<CmdOutput, String> {
     let mut cmd = new_command(program);
     cmd.args(args);
@@ -1112,6 +1166,9 @@ fn run_core(
     }
     cmd.env("VP_NO_COLOR", "1");
     cmd.env("NO_COLOR", "1");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     // GUI 下没有可交互的 stdin。vp 的破坏性命令没有 --yes/--force（pin 除外），
     // 因此确认由应用层负责；这里显式关闭 stdin，不依赖 EOF 被当成“确认”。
     cmd.stdin(Stdio::null());
@@ -1119,7 +1176,7 @@ fn run_core(
     let mut child = cmd.spawn().map_err(|e| format!("执行 {label} 失败: {e}"))?;
     let pid = child.id();
     CANCEL_FLAG.store(false, Ordering::SeqCst);
-    set_running(Some(pid));
+    set_running(vec![pid]);
 
     enum Msg {
         Line(bool, String),
@@ -1183,7 +1240,7 @@ fn run_core(
             }
             Ok(None) => {}
             Err(e) => {
-                set_running(None);
+                set_running(vec![]);
                 return Err(format!("等待 {label} 失败: {e}"));
             }
         }
@@ -1219,7 +1276,7 @@ fn run_core(
                 stdout.push('\n');
             }
         }
-        set_running(None);
+        set_running(vec![]);
         let mut msg = if cancelled {
             format!("{label} 已被用户取消。")
         } else {
@@ -1257,7 +1314,7 @@ fn run_core(
         }
         thread::sleep(Duration::from_millis(20));
     }
-    set_running(None);
+    set_running(vec![]);
 
     let stdout = stdout.trim().to_string();
     let stderr = stderr.trim().to_string();
@@ -1283,7 +1340,7 @@ fn run_raw(
     timeout: Duration,
     label: &str,
 ) -> Result<CmdOutput, String> {
-    run_core(program, args, cwd, timeout, label, None)
+    run_core(program, args, cwd, timeout, label, None, &[])
 }
 
 /// 与 `run` 相同，但把输出行实时推给 `progress(phase, message)`。
@@ -1294,8 +1351,20 @@ pub fn run_with_progress(
     timeout: Duration,
     progress: &dyn Fn(&str, &str),
 ) -> Result<String, String> {
+    run_with_progress_env(vp, args, cwd, timeout, progress, &[])
+}
+
+/// `run_with_progress` + 按进程注入环境变量（数据源镜像等）
+pub fn run_with_progress_env(
+    vp: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    progress: &dyn Fn(&str, &str),
+    extra_env: &[(String, String)],
+) -> Result<String, String> {
     let label = format!("`vp {}`", args.join(" "));
-    run_core(vp, args, cwd, timeout, &label, Some(progress)).map(|o| o.combined(&label))
+    run_core(vp, args, cwd, timeout, &label, Some(progress), extra_env).map(|o| o.combined(&label))
 }
 
 fn run_impl(
@@ -1429,14 +1498,91 @@ pub fn run_json(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<serde_json::Value, String> {
+    run_json_env(vp, args, cwd, timeout, &[])
+}
+
+/// `run_json` + 按进程注入环境变量（数据源镜像等）
+pub fn run_json_env(
+    vp: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(String, String)],
+) -> Result<serde_json::Value, String> {
+    run_json_env_parts(vp, args, cwd, timeout, extra_env).map(|(value, _)| value)
+}
+
+/// 与 `run_json_env` 相同，但额外返回 stderr 里的 `warning:` / `warn:` 行。
+/// Vite+ 1.8.0 起 `vp env current` 等命令会把非法 `engines.node` 之类的提示写到 stderr。
+pub fn run_json_env_warnings(
+    vp: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(String, String)],
+) -> Result<(serde_json::Value, Vec<String>), String> {
+    let (value, out) = run_json_env_parts(vp, args, cwd, timeout, extra_env)?;
+    let warnings = out
+        .stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("warning:") || lower.starts_with("warn:")
+        })
+        .map(str::to_string)
+        .collect();
+    Ok((value, warnings))
+}
+
+fn run_json_env_parts(
+    vp: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(String, String)],
+) -> Result<(serde_json::Value, CmdOutput), String> {
     let label = format!("`vp {}`", args.join(" "));
-    let out = run_raw(vp, args, cwd, timeout, &label)?;
+    let out = run_core(vp, args, cwd, timeout, &label, None, extra_env)?;
     let primary = if out.stdout.trim().is_empty() {
         out.stderr.as_str()
     } else {
         out.stdout.as_str()
     };
-    extract_json(primary).map_err(|e| format!("{e}\n{}", out.combined(&label)))
+    let value = extract_json(primary).map_err(|e| format!("{e}\n{}", out.combined(&label)))?;
+    Ok((value, out))
+}
+
+/// 校验 `vp env list --json` 的结构契约。
+///
+/// 官方文档只承诺顶层 `node` 与 `package_managers` 两个字段（数组元素 schema 未公开），
+/// 因此这里只校验这两个键是否存在：缺键说明 CLI 输出结构已变化，必须显式报错——
+/// 否则前端 `?? []` 会把它渲染成「暂无安装」，让用户误以为本机环境被清空。
+/// 键存在但数组为空是合法状态（确实没装）。
+pub fn validate_env_list(value: &serde_json::Value) -> Result<(), String> {
+    let Some(obj) = value.as_object() else {
+        return Err(format!(
+            "vp env list 返回的 JSON 结构无法识别（期望顶层对象）：{}",
+            brief_json(value)
+        ));
+    };
+    if obj.contains_key("node") || obj.contains_key("package_managers") {
+        return Ok(());
+    }
+    Err(format!(
+        "vp env list 返回的 JSON 缺少 node / package_managers 字段，可能 Vite+ 已更新输出结构。\
+请升级 EnvManager，或先在命令行执行 `vp env list` 核对实际环境（不修改任何内容）：{}",
+        brief_json(value)
+    ))
+}
+
+fn brief_json(value: &serde_json::Value) -> String {
+    let text = value.to_string();
+    if text.chars().count() > 400 {
+        format!("{}…", text.chars().take(400).collect::<String>())
+    } else {
+        text
+    }
 }
 
 /// `vp --version`
@@ -1470,6 +1616,356 @@ pub fn env_list_remote_args(selector: Option<&str>, lts: bool, all: bool) -> Vec
     }
     args.push("--json".to_string());
     args
+}
+
+/* ------------------------------------------------- 远端列表多数据源竞速 */
+
+/// 竞速时单路数据源的超时
+pub const TIMEOUT_RACER: Duration = Duration::from_secs(20);
+/// 错峰起跑间隔：第一路超过这个时间没返回就补发其余源，避免好网络下白起多个进程
+pub const RACE_HEDGE: Duration = Duration::from_millis(1200);
+
+#[derive(Debug, Clone)]
+pub struct RemoteSource {
+    pub id: String,
+    pub label: String,
+    pub node_mirror: Option<String>,
+    pub npm_registry: Option<String>,
+}
+
+/// 预置数据源。官方源始终在列，作为新鲜度基准。
+/// 预置镜像按实测同步时效筛选：npmmirror / 清华 TUNA / 北外 BFSU 与官方保持一致；
+/// 腾讯 / 华为的 Node 镜像实测滞后数天，但其 npm registry 实时同步，
+/// 作为默认关闭的备选，靠官方新鲜度复核兜底。
+pub fn remote_sources(cfg: &crate::config::RemoteSources) -> Vec<RemoteSource> {
+    let mut list = vec![RemoteSource {
+        id: "official".into(),
+        label: "官方源".into(),
+        node_mirror: None,
+        npm_registry: None,
+    }];
+    if cfg.npmmirror {
+        list.push(RemoteSource {
+            id: "npmmirror".into(),
+            label: "npmmirror 镜像".into(),
+            node_mirror: Some("https://registry.npmmirror.com/-/binary/node".into()),
+            npm_registry: Some("https://registry.npmmirror.com".into()),
+        });
+    }
+    if cfg.tuna {
+        list.push(RemoteSource {
+            id: "tuna".into(),
+            label: "清华 TUNA 镜像".into(),
+            node_mirror: Some("https://mirrors.tuna.tsinghua.edu.cn/nodejs-release".into()),
+            npm_registry: None,
+        });
+    }
+    if cfg.bfsu {
+        list.push(RemoteSource {
+            id: "bfsu".into(),
+            label: "北外 BFSU 镜像".into(),
+            node_mirror: Some("https://mirrors.bfsu.edu.cn/nodejs-release".into()),
+            npm_registry: None,
+        });
+    }
+    if cfg.tencent {
+        list.push(RemoteSource {
+            id: "tencent".into(),
+            label: "腾讯云镜像".into(),
+            node_mirror: Some("https://mirrors.cloud.tencent.com/nodejs-release".into()),
+            npm_registry: Some("https://mirrors.cloud.tencent.com/npm".into()),
+        });
+    }
+    if cfg.huawei {
+        list.push(RemoteSource {
+            id: "huawei".into(),
+            label: "华为云镜像".into(),
+            node_mirror: Some("https://mirrors.huaweicloud.com/nodejs".into()),
+            npm_registry: Some("https://mirrors.huaweicloud.com/repository/npm".into()),
+        });
+    }
+    list
+}
+
+/// 该源对当前查询要注入的环境变量；官方源返回空。
+/// selector 为空（查全部工具）时两类变量同时注入。
+pub fn source_env(source: &RemoteSource, selector: Option<&str>) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    let want_node = selector.map(|s| s == "node").unwrap_or(true);
+    let want_pm = selector.map(|s| s != "node").unwrap_or(true);
+    if want_node {
+        if let Some(m) = &source.node_mirror {
+            env.push(("VP_NODE_DIST_MIRROR".into(), m.clone()));
+        }
+    }
+    if want_pm {
+        if let Some(r) = &source.npm_registry {
+            env.push(("NPM_CONFIG_REGISTRY".into(), r.clone()));
+        }
+    }
+    env
+}
+
+/// 该源是否适用于当前查询（官方源始终适用；只配了 Node 镜像的源不参与包管理器查询）
+pub fn source_applies(source: &RemoteSource, selector: Option<&str>) -> bool {
+    source.id == "official" || !source_env(source, selector).is_empty()
+}
+
+#[derive(Debug)]
+pub struct RaceWinner {
+    pub value: serde_json::Value,
+    pub source_id: String,
+    pub source_label: String,
+}
+
+/// 竞速结果必须「完整」：对应工具数组非空才算有效，
+/// 防止某个源返回成功但空数据时抢赢。
+fn race_payload_ok(value: &serde_json::Value, selector: Option<&str>) -> bool {
+    let non_empty = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+    match selector {
+        Some("node") => non_empty(value.get("node")),
+        Some(pm) => non_empty(
+            value
+                .get("package_managers")
+                .and_then(|m| m.get(pm)),
+        ),
+        None => {
+            non_empty(value.get("node"))
+                || value
+                    .get("package_managers")
+                    .and_then(|m| m.as_object())
+                    .is_some_and(|m| m.values().any(|v| non_empty(Some(v))))
+        }
+    }
+}
+
+struct Racer {
+    source: RemoteSource,
+    child: Option<std::process::Child>,
+    spawned_at: Instant,
+    finished: bool,
+    error: Option<String>,
+    stdout: String,
+    stderr: String,
+}
+
+fn racer_output_brief(r: &Racer) -> String {
+    let text = if r.stderr.trim().is_empty() {
+        r.stdout.trim()
+    } else {
+        r.stderr.trim()
+    };
+    text.chars().take(300).collect()
+}
+
+/// 多数据源竞速执行 `vp env list-remote`：sources 已按优先级排序（上次获胜源在首位）。
+/// 首个返回完整有效 JSON 的源获胜，其余进程树立即终止；全部失败才报错。
+/// 语义是「首个成功」而非「首个落定」——某路快速失败不会淘汰仍在路上的好源。
+pub fn race_json(
+    vp: &Path,
+    args: &[String],
+    sources: &[RemoteSource],
+    selector: Option<&str>,
+) -> Result<RaceWinner, String> {
+    if sources.is_empty() {
+        return Err("没有可用的数据源。".into());
+    }
+    CANCEL_FLAG.store(false, Ordering::SeqCst);
+    let start = Instant::now();
+    let (tx, rx) = mpsc::channel::<(usize, bool, String)>();
+    let mut racers: Vec<Racer> = sources
+        .iter()
+        .map(|s| Racer {
+            source: s.clone(),
+            child: None,
+            spawned_at: start,
+            finished: false,
+            error: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+        .collect();
+
+    let register = |racers: &Vec<Racer>| {
+        set_running(
+            racers
+                .iter()
+                .filter_map(|r| r.child.as_ref().map(|c| c.id()))
+                .collect(),
+        );
+    };
+
+    let spawn_racer = |idx: usize, racers: &mut Vec<Racer>, tx: &mpsc::Sender<(usize, bool, String)>| {
+        let r = &mut racers[idx];
+        let mut cmd = new_command(vp);
+        cmd.args(args);
+        cmd.env("VP_NO_COLOR", "1");
+        cmd.env("NO_COLOR", "1");
+        for (k, v) in source_env(&r.source, selector) {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                if let Some(stream) = child.stdout.take() {
+                    let tx = tx.clone();
+                    thread::spawn(move || {
+                        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                            if tx.send((idx, false, line)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                if let Some(stream) = child.stderr.take() {
+                    let tx = tx.clone();
+                    thread::spawn(move || {
+                        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                            if tx.send((idx, true, line)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                r.child = Some(child);
+                r.spawned_at = Instant::now();
+            }
+            Err(e) => {
+                r.finished = true;
+                r.error = Some(format!("启动失败: {e}"));
+            }
+        }
+    };
+
+    let kill_all = |racers: &mut Vec<Racer>| {
+        for r in racers.iter_mut() {
+            if let Some(child) = r.child.as_mut() {
+                kill_tree(child.id());
+                // 给终止一点时间确认退出，未退出的交给调用方提示
+                for _ in 0..20 {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) => thread::sleep(Duration::from_millis(50)),
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    };
+
+    spawn_racer(0, &mut racers, &tx);
+    register(&racers);
+
+    let mut next_spawn = 1usize;
+    let winner = loop {
+        while let Ok((idx, is_err, line)) = rx.try_recv() {
+            let r = &mut racers[idx];
+            let buf = if is_err { &mut r.stderr } else { &mut r.stdout };
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+
+        if CANCEL_FLAG.load(Ordering::SeqCst) {
+            kill_all(&mut racers);
+            set_running(vec![]);
+            return Err("远端版本列表获取已被用户取消。".into());
+        }
+
+        let mut found: Option<RaceWinner> = None;
+        for r in racers.iter_mut() {
+            if r.finished || r.child.is_none() {
+                continue;
+            }
+            let pid = r.child.as_ref().unwrap().id();
+            let status = match r.child.as_mut().unwrap().try_wait() {
+                Ok(s) => s,
+                Err(e) => {
+                    r.finished = true;
+                    r.error = Some(format!("等待进程失败: {e}"));
+                    continue;
+                }
+            };
+            if let Some(status) = status {
+                r.finished = true;
+                if status.success() {
+                    let primary = if r.stdout.trim().is_empty() {
+                        r.stderr.clone()
+                    } else {
+                        r.stdout.clone()
+                    };
+                    match extract_json(&primary) {
+                        Ok(value) if race_payload_ok(&value, selector) => {
+                            found = Some(RaceWinner {
+                                value,
+                                source_id: r.source.id.clone(),
+                                source_label: r.source.label.clone(),
+                            });
+                            break;
+                        }
+                        Ok(_) => {
+                            r.error = Some("返回数据为空或不完整，已忽略该源".into());
+                        }
+                        Err(e) => {
+                            r.error = Some(format!("{e}；输出：{}", racer_output_brief(r)));
+                        }
+                    }
+                } else {
+                    r.error = Some(format!(
+                        "退出码 {:?}；输出：{}",
+                        status.code(),
+                        racer_output_brief(r)
+                    ));
+                }
+                continue;
+            }
+            if Instant::now() >= r.spawned_at + TIMEOUT_RACER {
+                kill_tree(pid);
+                r.finished = true;
+                r.error = Some(format!(
+                    "超过 {} 秒未返回，已终止",
+                    TIMEOUT_RACER.as_secs()
+                ));
+            }
+        }
+        if let Some(w) = found {
+            // 获胜：终止其余源并确认退出，避免残留进程
+            kill_all(&mut racers);
+            thread::sleep(Duration::from_millis(100));
+            while let Ok((idx, is_err, line)) = rx.try_recv() {
+                let r = &mut racers[idx];
+                let buf = if is_err { &mut r.stderr } else { &mut r.stdout };
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+            set_running(vec![]);
+            break w;
+        }
+
+        // 错峰补发：到了对冲时间，或已起跑的源全部失败，就立刻发下一路
+        if next_spawn < racers.len() {
+            let attempted_all_done = racers[..next_spawn].iter().all(|r| r.finished);
+            if start.elapsed() >= RACE_HEDGE * next_spawn as u32 || attempted_all_done {
+                spawn_racer(next_spawn, &mut racers, &tx);
+                next_spawn += 1;
+            }
+        }
+        register(&racers);
+
+        if racers.iter().all(|r| r.finished) {
+            set_running(vec![]);
+            let detail = racers
+                .iter()
+                .map(|r| format!("· {}: {}", r.source.label, r.error.as_deref().unwrap_or("未知错误")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(format!(
+                "所有数据源均未能返回完整的版本列表：\n{detail}\n\n请检查网络，或在设置中启用 / 配置可用的镜像源。"
+            ));
+        }
+        thread::sleep(Duration::from_millis(80));
+    };
+    Ok(winner)
 }
 
 pub fn env_pin_args(
@@ -1721,7 +2217,7 @@ fn ensure_failed(mut result: EnsureResult, mut logs: Vec<String>, message: Strin
     result
 }
 
-/// 启动自检：确保 vp 存在且版本 >= MIN_VERSION（当前 1.5.1）。
+/// 启动自检：确保 vp 存在且版本 >= MIN_VERSION（当前 1.7.0）。
 /// `allow_mutation = false` 时只检测，不安装 / 不升级（启动路径用它）；
 /// 用户明确点击「自动安装 / 升级」时才传 true。
 /// `progress(phase, message)` 用于向前端推送当前步骤。
@@ -1830,6 +2326,19 @@ where
             "检测到 Vite+ v{before}，低于 {MIN_VERSION}。点击「自动安装 / 升级」执行 vp upgrade。"
         ));
         return result;
+    }
+
+    // Vite+ 1.8.0 起，没有全局 vp 时 `vp upgrade` 只会打印安装命令，无法自我升级；
+    // 解析到项目内副本时直接引导安装全局 CLI，避免“升级后版本仍为 …”的误导。
+    if is_local_layout(&vp) {
+        return ensure_failed(
+            result,
+            logs,
+            format!(
+                "当前解析到的是项目内的 Vite+ 副本（{}），它不能自我升级。请安装全局 Vite+：irm https://vite.plus/ps1 | iex，然后重新检测。",
+                vp.display()
+            ),
+        );
     }
 
     result.previous_version = Some(before.clone());
@@ -2089,6 +2598,23 @@ fn after_key(line: &str, key: &str) -> Option<String> {
     None
 }
 
+/// 在 haystack 中按 ASCII 大小写不敏感查找 needle（须为纯 ASCII），返回字节偏移。
+/// 不用 `to_lowercase()` 后再 find：部分非 ASCII 字符小写后字节长度会变，偏移会对不上原串。
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    debug_assert!(!n.is_empty());
+    if h.len() < n.len() {
+        return None;
+    }
+    (0..=h.len() - n.len()).find(|&i| {
+        h[i..i + n.len()]
+            .iter()
+            .zip(n)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
 /// 这些行不是路径，避免把 `Version: 1.4.0` 当成可执行文件路径
 fn is_meta_line(line: &str) -> bool {
     let (name, _) = match line.split_once(':') {
@@ -2191,6 +2717,43 @@ pub fn parse_upgrade_check(raw: &str) -> UpgradeCheck {
                 }
             }
         }
+        // 真实输出里版本号不在 `Key: value` 的 value 位，after_key 匹配不到：
+        // `info: found vite-plus@1.8.0 (current: 1.7.0)` / `Update available: 1.7.0 → 1.8.0`
+        if current.is_none() {
+            if let Some(idx) = find_ascii_ci(t, "(current:") {
+                let v = t[idx + "(current:".len()..]
+                    .split(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if parse_version(v).is_some() {
+                    current = Some(v.to_string());
+                }
+            }
+        }
+        if latest.is_none() {
+            if let Some(idx) = find_ascii_ci(t, "vite-plus@") {
+                let v = t[idx + "vite-plus@".len()..]
+                    .split(|c: char| c.is_whitespace() || c == '(')
+                    .next()
+                    .unwrap_or("");
+                if parse_version(v).is_some() {
+                    latest = Some(v.to_string());
+                }
+            } else if find_ascii_ci(t, "update available").is_some() {
+                if let Some(pos) = t.find("->").or_else(|| t.find('→')) {
+                    let v = t[pos..]
+                        .trim_start_matches(|c: char| c == '-' || c == '>' || c == '→')
+                        .trim()
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    if parse_version(v).is_some() {
+                        latest = Some(v.to_string());
+                    }
+                }
+            }
+        }
         // `Already up to date (1.4.0)` / `已是最新版本 (1.4.0)`
         let says_uptodate = lower_all.contains("up to date")
             || lower_all.contains("up-to-date")
@@ -2211,8 +2774,13 @@ pub fn parse_upgrade_check(raw: &str) -> UpgradeCheck {
     let says_uptodate = lower_all.contains("up to date")
         || lower_all.contains("up-to-date")
         || raw.contains("已是最新");
+    // 比较用语义化元组，不用字符串相等：带 build 元数据 / v 前缀 / 补零差异都不会误判。
+    // `current >= latest` 即视为最新——registry 镜像滞后给出更旧的 latest 时不应提示「可更新」。
     let up_to_date = match (&current, &latest) {
-        (Some(c), Some(l)) => c == l,
+        (Some(c), Some(l)) => match cmp_version(c, l) {
+            Some(ord) => ord != std::cmp::Ordering::Less,
+            None => c == l,
+        },
         _ => says_uptodate,
     };
     UpgradeCheck {
@@ -2234,6 +2802,167 @@ fn inside_version(text: &str) -> String {
     cleaned.trim_start_matches('v').to_string()
 }
 
+/* --------------------------------------------- Vite+ 自身版本统一检测（公共封装） */
+
+/// 系统页 / 项目页共用的 Vite+ 自身版本统一检测结果。
+/// 「最新版本」优先取 `vp upgrade --check` 的官方判定；解析不出结论时用 registry 的
+/// dist-tags.latest 兜底（结构稳定、不依赖 CLI 文案），并用 `latest_source` 标明来源。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct VpSelfCheck {
+    /// 本地 `vp --version` 清洗后的版本号；读不到为 None
+    pub current: Option<String>,
+    /// 最新版本号（官方 `--check` 或 registry 兜底）
+    pub latest: Option<String>,
+    /// 本地版本是否已不低于 latest
+    pub up_to_date: bool,
+    /// 本地版本是否满足本客户端要求的最低版本（≥ MIN_VERSION）
+    pub supported: bool,
+    /// 两条通道都未得到有效结论时的原始输出（网络 / 命令异常）；不影响 vp 可用性
+    pub check_error: Option<String>,
+    /// latest 的来源：`vp`（官方 --check）/ `registry`（npm dist-tags 兜底）
+    pub latest_source: Option<String>,
+}
+
+/// 远端检查结论的缓存条目：latest / up_to_date / 来源 + 条目自身有效期。
+/// 只缓存拿到有效结论的结果；失败不缓存，下次立即重试。
+#[derive(Debug, Clone)]
+struct SelfCheckRemote {
+    latest: Option<String>,
+    up_to_date: bool,
+    source: String,
+}
+
+static SELF_CHECK_CACHE: Mutex<Option<(String, Instant, Duration, SelfCheckRemote)>> =
+    Mutex::new(None);
+
+/// `vp upgrade --check` 结论的缓存 TTL：对齐 vp 官方自动更新检查的 24 小时策略
+const SELF_CHECK_TTL: Duration = Duration::from_secs(24 * 3600);
+/// registry 兜底结论的缓存 TTL：对齐 vp 对 dist-tag 的 1 小时解析缓存
+const SELF_CHECK_REGISTRY_TTL: Duration = Duration::from_secs(3600);
+
+/// 升级成功后调用，让下次 self_check 重新联网核对
+pub fn invalidate_self_check() {
+    *SELF_CHECK_CACHE.lock().unwrap() = None;
+}
+
+/// 本地版本是否满足本客户端要求的最低版本（≥ MIN_VERSION）
+fn supported_version(current: &Option<String>) -> bool {
+    current
+        .as_deref()
+        .and_then(parse_version)
+        .is_some_and(|v| v >= MIN_VERSION_TUPLE)
+}
+
+/// 本地版本 vs 最新版本的「已是最新」判定：解析失败时退回字符串相等
+fn is_up_to_date(current: &Option<String>, latest: &str) -> bool {
+    current
+        .as_deref()
+        .and_then(|c| cmp_version(c, latest))
+        .map(|ord| ord != std::cmp::Ordering::Less)
+        .unwrap_or_else(|| current.as_deref() == Some(latest))
+}
+
+/// 由本地版本与一次 `upgrade --check` 解析结果组装统一检测结果（纯函数，便于单测）
+fn assemble_self_check(
+    current: Option<String>,
+    check: &UpgradeCheck,
+    source: &str,
+) -> VpSelfCheck {
+    let supported = supported_version(&current);
+    VpSelfCheck {
+        supported,
+        current,
+        latest: check.latest.clone(),
+        up_to_date: check.up_to_date,
+        check_error: None,
+        latest_source: Some(source.to_string()),
+    }
+}
+
+/// 统一检测入口：本地 `vp --version` 实时读取（快），远端结论有缓存（慢、需网络）。
+/// 系统页的可更新按钮与项目页的「系统 vp 是否最新」都从这里拿结论。
+///
+/// 双通道设计：
+/// 1. `vp upgrade --check`——官方语义，能识别 Homebrew 安装 / 自定义 registry / dist-tag；
+/// 2. registry `dist-tags.latest`——结构化字段，作为第 1 步解析不出结论时的兜底，
+///    避免 Vite+ 更换输出文案后客户端永久看不到「可更新」。
+pub fn self_check(vp: &Path, cfg: &crate::config::RemoteSources) -> VpSelfCheck {
+    let current = version(vp).ok().map(|raw| clean_version(&raw));
+
+    // 缓存 key 带上本地版本：用户在命令行自行升级 vp 后，旧结论立即失效，
+    // 不会再出现「当前 1.9.0，却提示可更新到 1.8.0」这种倒退提示。
+    let key = format!(
+        "{}|{}",
+        vp.to_string_lossy(),
+        current.as_deref().unwrap_or("")
+    );
+    let cached = {
+        let guard = SELF_CHECK_CACHE.lock().unwrap();
+        match guard.as_ref() {
+            Some((k, at, ttl, remote)) if *k == key && at.elapsed() < *ttl => Some(remote.clone()),
+            _ => None,
+        }
+    };
+
+    if let Some(remote) = cached {
+        return VpSelfCheck {
+            supported: supported_version(&current),
+            current,
+            latest: remote.latest,
+            up_to_date: remote.up_to_date,
+            check_error: None,
+            latest_source: Some(remote.source),
+        };
+    }
+
+    // 失败时错误文本同样交给解析器：解析器对任意文本安全，解不出结论即视为本次失败
+    let raw = run(
+        vp,
+        &["upgrade".to_string(), "--check".to_string()],
+        None,
+        TIMEOUT_REMOTE,
+    )
+    .unwrap_or_else(|e| e);
+    let parsed = parse_upgrade_check(&raw);
+    if parsed.latest.is_some() || parsed.up_to_date {
+        let remote = SelfCheckRemote {
+            latest: parsed.latest.clone(),
+            up_to_date: parsed.up_to_date,
+            source: "vp".to_string(),
+        };
+        *SELF_CHECK_CACHE.lock().unwrap() =
+            Some((key, Instant::now(), SELF_CHECK_TTL, remote));
+        return assemble_self_check(current, &parsed, "vp");
+    }
+
+    // 兜底通道：只有 `--check` 拿不到任何结论时才启用，避免与官方语义分歧。
+    // registry 返回的是纯 npm dist-tags，不涉及安装方式差异，因此仅用于「有没有新版本」。
+    match crate::vpsync::fetch_latest(cfg) {
+        Ok((latest, _label)) => {
+            let up_to_date = is_up_to_date(&current, &latest);
+            let remote = SelfCheckRemote {
+                latest: Some(latest.clone()),
+                up_to_date,
+                source: "registry".to_string(),
+            };
+            *SELF_CHECK_CACHE.lock().unwrap() =
+                Some((key, Instant::now(), SELF_CHECK_REGISTRY_TTL, remote));
+            let mut out = assemble_self_check(current, &parsed, "registry");
+            out.latest = Some(latest);
+            out.up_to_date = up_to_date;
+            // 保留原始输出，便于用户在界面上看到「官方检查失败的原因」
+            out.check_error = Some(raw);
+            out
+        }
+        Err(_) => {
+            let mut merged = assemble_self_check(current, &parsed, "vp");
+            merged.latest = None;
+            merged.check_error = Some(raw);
+            merged
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2246,10 +2975,11 @@ mod tests {
         assert_eq!(parse_version("1.4"), Some((1, 4, 0)));
         assert!(!is_supported("vp v1.3.9"));
         assert!(!is_supported("vp v1.4.0"));
-        // 1.5.1 是最低门槛：1.5.0 缺 `vp env use` 的高危注入修复，必须判为不合规
-        assert!(!is_supported("vp v1.5.0"));
-        assert!(is_supported("vp v1.5.1"));
-        assert!(is_supported("vp v1.5.10"));
+        // 1.7.0 是最低门槛：1.5.0 缺 `vp env use` 的高危注入修复，
+        // 1.6.x 没有 tsrs 类型检查与 `vp upgrade` 的回滚 / 并发互斥修复，均判为不合规
+        assert!(!is_supported("vp v1.6.9"));
+        assert!(is_supported("vp v1.7.0"));
+        assert!(is_supported("vp v1.7.10"));
         assert!(is_supported("vp v2.0.0"));
     }
 
@@ -2431,13 +3161,79 @@ mod tests {
         let check = parse_upgrade_check(newer);
         assert_eq!(check.latest.as_deref(), Some("1.5.0"));
         assert!(!check.up_to_date);
+
+        // vp upgrade --check 在可更新机器上的真实输出（1.7.0 → 1.8.0）
+        let real = "info: checking for updates...\ninfo: found vite-plus@1.8.0 (current: 1.7.0)\nUpdate available: 1.7.0 → 1.8.0\nRun `vp upgrade` to update.\n";
+        let check = parse_upgrade_check(real);
+        assert_eq!(check.current.as_deref(), Some("1.7.0"));
+        assert_eq!(check.latest.as_deref(), Some("1.8.0"));
+        assert!(!check.up_to_date);
+
+        // 已是最新时的真实输出
+        let real_ok = "info: checking for updates...\ninfo: found vite-plus@1.8.0 (current: 1.8.0)\n\n✓ Already up to date (1.8.0)\n";
+        let check = parse_upgrade_check(real_ok);
+        assert_eq!(check.current.as_deref(), Some("1.8.0"));
+        assert_eq!(check.latest.as_deref(), Some("1.8.0"));
+        assert!(check.up_to_date);
+    }
+
+    #[test]
+    fn assembles_self_check() {
+        // 本地 1.7.0，远端检查最新为 1.8.0 → 支持但非最新
+        let check = parse_upgrade_check(
+            "info: checking for updates...\ninfo: found vite-plus@1.8.0 (current: 1.7.0)\nUpdate available: 1.7.0 → 1.8.0\n",
+        );
+        let merged = assemble_self_check(Some("1.7.0".to_string()), &check, "vp");
+        assert_eq!(merged.current.as_deref(), Some("1.7.0"));
+        assert_eq!(merged.latest.as_deref(), Some("1.8.0"));
+        assert!(merged.supported);
+        assert!(!merged.up_to_date);
+        assert!(merged.check_error.is_none());
+        assert_eq!(merged.latest_source.as_deref(), Some("vp"));
+
+        // 低于最低版本 → supported=false
+        let merged = assemble_self_check(Some("1.6.0".to_string()), &check, "vp");
+        assert!(!merged.supported);
+
+        // 本地版本读不到 → current=None 且 supported=false，远端结论不受影响
+        let merged = assemble_self_check(None, &check, "vp");
+        assert_eq!(merged.current, None);
+        assert!(!merged.supported);
+        assert_eq!(merged.latest.as_deref(), Some("1.8.0"));
+
+        // 缓存失效入口：清空后缓存为空
+        invalidate_self_check();
+        assert!(SELF_CHECK_CACHE.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn version_parsing_survives_output_changes() {
+        // 首行追加环境信息时，仍取第一个 semver，而不是末尾的 Node 版本
+        assert_eq!(clean_version("vp v1.9.0 (node v26.13.1)"), "1.9.0");
+        assert_eq!(clean_version("vite-plus v2.0.0 - Node.js v26.1.0"), "2.0.0");
+        // 老格式 / 两段版本继续可用
+        assert_eq!(clean_version("vp v1.4"), "1.4");
+        assert_eq!(clean_version("vite-plus 1.1.0\n"), "1.1.0");
+        // 完全没有 semver 时不 panic，交给上层判错
+        assert_eq!(parse_version("vp unknown"), None);
+
+        use std::cmp::Ordering;
+        assert_eq!(cmp_version("1.10.0", "1.8.0"), Some(Ordering::Greater));
+        assert_eq!(cmp_version("1.9.0+build.1", "1.9.0"), Some(Ordering::Equal));
+        assert_eq!(cmp_version("2.0.0", "1.99.99"), Some(Ordering::Greater));
+        assert_eq!(cmp_version("abc", "1.0.0"), None);
+
+        // 本地已高于 latest（镜像滞后 / 手动升级）时不应判为可更新
+        assert!(is_up_to_date(&Some("1.9.0".to_string()), "1.8.0"));
+        assert!(!is_up_to_date(&Some("1.8.0".to_string()), "1.9.0"));
+        assert!(is_up_to_date(&Some("1.9.0".to_string()), "1.9.0"));
     }
 
     #[test]
     fn audit_detects_missing_shim_and_path_conflicts() {
-        let root = std::env::temp_dir().join(format!("flowdeck-audit-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("envmanager-audit-{}", std::process::id()));
         let other_root =
-            std::env::temp_dir().join(format!("flowdeck-audit-other-{}", std::process::id()));
+            std::env::temp_dir().join(format!("envmanager-audit-other-{}", std::process::id()));
         let shim_dir = root.join("bin");
         let other_dir = other_root.join("bin");
         std::fs::create_dir_all(&shim_dir).unwrap();
@@ -2521,9 +3317,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn same_dir_launchers_do_not_warn_as_multiple_copies() {
-        let root = std::env::temp_dir().join(format!("flowdeck-audit-ext-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("envmanager-audit-ext-{}", std::process::id()));
         let other_root =
-            std::env::temp_dir().join(format!("flowdeck-audit-ext-other-{}", std::process::id()));
+            std::env::temp_dir().join(format!("envmanager-audit-ext-other-{}", std::process::id()));
         let shim_dir = root.join("bin");
         let other_dir = other_root.join("node");
         std::fs::create_dir_all(&shim_dir).unwrap();
@@ -2552,7 +3348,7 @@ mod tests {
     // ------------------------------------------------ vp 副本分类单测
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("flowdeck-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("envmanager-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -2795,5 +3591,155 @@ mod tests {
 
         std::fs::remove_dir_all(&root_a).ok();
         std::fs::remove_dir_all(&root_b).ok();
+    }
+
+    /* ------------------------------------------- 远端列表多数据源竞速 */
+
+    fn source(id: &str, node: Option<&str>, npm: Option<&str>) -> RemoteSource {
+        RemoteSource {
+            id: id.into(),
+            label: id.into(),
+            node_mirror: node.map(String::from),
+            npm_registry: npm.map(String::from),
+        }
+    }
+
+    #[test]
+    fn source_env_matches_selector() {
+        let s = source("m", Some("https://node.example"), Some("https://npm.example"));
+        let node_env = source_env(&s, Some("node"));
+        assert_eq!(node_env.len(), 1);
+        assert_eq!(node_env[0].0, "VP_NODE_DIST_MIRROR");
+        let pm_env = source_env(&s, Some("pnpm"));
+        assert_eq!(pm_env.len(), 1);
+        assert_eq!(pm_env[0].0, "NPM_CONFIG_REGISTRY");
+        assert_eq!(source_env(&s, None).len(), 2);
+        // 只配了 Node 镜像的源不参与包管理器查询
+        let node_only = source("t", Some("https://node.example"), None);
+        assert!(source_applies(&node_only, Some("node")));
+        assert!(!source_applies(&node_only, Some("pnpm")));
+        assert!(source_applies(&source("official", None, None), Some("pnpm")));
+    }
+
+    #[test]
+    fn remote_sources_defaults_and_presets() {
+        let cfg = crate::config::RemoteSources::default();
+        let list = remote_sources(&cfg);
+        assert_eq!(list[0].id, "official");
+        assert!(list.iter().any(|s| s.id == "npmmirror"));
+        assert!(list.iter().any(|s| s.id == "tuna"));
+        // 新增预置源默认关闭，需要时手动开启
+        for id in ["bfsu", "tencent", "huawei"] {
+            assert!(!list.iter().any(|s| s.id == id));
+        }
+
+        let cfg = crate::config::RemoteSources {
+            npmmirror: false,
+            tuna: false,
+            bfsu: true,
+            tencent: true,
+            huawei: true,
+        };
+        let list = remote_sources(&cfg);
+        assert_eq!(list.len(), 4);
+        let bfsu = list.iter().find(|s| s.id == "bfsu").unwrap();
+        assert!(bfsu.node_mirror.is_some());
+        assert_eq!(bfsu.npm_registry, None);
+        for id in ["tencent", "huawei"] {
+            let s = list.iter().find(|s| s.id == id).unwrap();
+            assert!(s.node_mirror.is_some());
+            assert!(s.npm_registry.is_some());
+        }
+    }
+
+    #[test]
+    fn race_payload_requires_nonempty_data() {
+        let empty = serde_json::json!({ "node": [] });
+        assert!(!race_payload_ok(&empty, Some("node")));
+        let full = serde_json::json!({ "node": [{ "version": "22.11.0" }] });
+        assert!(race_payload_ok(&full, Some("node")));
+        assert!(!race_payload_ok(&full, Some("pnpm")));
+        let pm = serde_json::json!({ "package_managers": { "pnpm": [{ "version": "10.0.0" }] } });
+        assert!(race_payload_ok(&pm, Some("pnpm")));
+        assert!(race_payload_ok(&pm, None));
+        assert!(!race_payload_ok(&serde_json::json!({}), None));
+    }
+
+    /// 需要本机 vp 与网络：`cargo test race -- --ignored`
+    #[test]
+    #[ignore]
+    fn race_returns_complete_list_from_real_sources() {
+        let vp = resolve(None).expect("本机应装有 vp");
+        let cfg = crate::config::RemoteSources::default();
+        let sources = remote_sources(&cfg);
+        let args = env_list_remote_args(Some("node"), false, false);
+        let winner = race_json(&vp, &args, &sources, Some("node")).unwrap();
+        assert!(race_payload_ok(&winner.value, Some("node")));
+        assert!(sources.iter().any(|s| s.id == winner.source_id));
+    }
+
+    /// 坏源快速失败不能淘汰仍在路上的好源（「首个成功」而非「首个落定」）。
+    /// 用包管理器做场景：实测 vp 对无效 NPM_CONFIG_REGISTRY 直接报错；
+    /// 而 Node 镜像失败时 vp 会静默回退官方源，坏镜像并不会失败。
+    #[test]
+    #[ignore]
+    fn race_skips_fast_failing_source_and_wins_with_official() {
+        let vp = resolve(None).expect("本机应装有 vp");
+        let bad = source("bad", None, Some("https://nonexistent-host-xyz.invalid"));
+        let official = source("official", None, None);
+        let args = env_list_remote_args(Some("pnpm"), false, false);
+        let winner = race_json(&vp, &args, &[bad, official], Some("pnpm")).unwrap();
+        assert_eq!(winner.source_id, "official");
+        assert!(race_payload_ok(&winner.value, Some("pnpm")));
+    }
+
+    /// 单源镜像请求（官方新鲜度校验走的路径）
+    #[test]
+    #[ignore]
+    fn single_source_mirror_request_works() {
+        let vp = resolve(None).expect("本机应装有 vp");
+        let cfg = crate::config::RemoteSources::default();
+        let sources = remote_sources(&cfg);
+        let mirror = sources.iter().find(|s| s.id == "npmmirror").unwrap();
+        let args = env_list_remote_args(Some("node"), false, false);
+        let value = run_json_env(
+            &vp,
+            &args,
+            None,
+            TIMEOUT_REMOTE,
+            &source_env(mirror, Some("node")),
+        )
+        .unwrap();
+        assert!(race_payload_ok(&value, Some("node")));
+    }
+
+    /// 唯一源挂起时，用户取消应立即终止进程树并返回取消错误，而不是等满超时。
+    /// 用本地 TCP 黑洞模拟「连接成功但永不响应」的防火墙丢包场景。
+    /// 必须用包管理器：实测 vp 对失败的 Node 镜像会静默回退官方源（且带本地缓存），
+    /// 而 NPM_CONFIG_REGISTRY 失败不会回退，请求会真正挂起。
+    #[test]
+    #[ignore]
+    fn cancel_stops_hanging_race() {
+        let vp = resolve(None).expect("本机应装有 vp");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // 接受连接后既不响应也不关闭，让 vp 的 HTTP 请求一直挂着
+        let _hold = thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept() {
+                held.push(stream);
+            }
+        });
+        let hanging = source("hanging", None, Some(&format!("http://127.0.0.1:{port}")));
+        let args = env_list_remote_args(Some("pnpm"), false, false);
+        let handle = thread::spawn(move || race_json(&vp, &args, &[hanging], Some("pnpm")));
+        thread::sleep(Duration::from_millis(1500));
+        let result = cancel_current();
+        assert!(result.cancelled, "应已终止进程树: {}", result.message);
+        let err = handle
+            .join()
+            .unwrap()
+            .expect_err("挂起源被取消后应返回错误");
+        assert!(err.contains("取消"), "unexpected: {err}");
     }
 }

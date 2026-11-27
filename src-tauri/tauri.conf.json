@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "FlowDeck",
+  "productName": "EnvManager",
   "version": "0.1.0",
-  "identifier": "dev.flowdeck.app",
+  "identifier": "dev.envmanager.app",
   "build": {
     "beforeDevCommand": "bun run dev",
     "devUrl": "http://localhost:1520",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "FlowDeck",
+        "title": "EnvManager",
         "width": 1520,
         "height": 940,
         "resizable": false,
@@ -22,7 +22,8 @@
         "decorations": false,
         "center": true,
         "dragDropEnabled": false,
-        "titleBarStyle": "Transparent"
+        "titleBarStyle": "Transparent",
+        "visible": false
       }
     ],
     "security": {

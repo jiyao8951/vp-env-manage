@@ -3,17 +3,42 @@ import { open } from "@tauri-apps/plugin-dialog";
 
 /* ------------------------------------------------------------------ 配置 */
 
+export interface RemoteSourcesConfig {
+  /** npmmirror（Node 二进制 + npm registry） */
+  npmmirror: boolean;
+  /** 清华 TUNA（仅 Node 二进制镜像） */
+  tuna: boolean;
+  /** 北外 BFSU（仅 Node 二进制镜像，默认关闭） */
+  bfsu: boolean;
+  /** 腾讯云（Node 二进制 + npm registry，默认关闭） */
+  tencent: boolean;
+  /** 华为云（Node 二进制 + npm registry，默认关闭） */
+  huawei: boolean;
+}
+
 export interface Config {
   vpPath?: string | null;
   lastProjectDir?: string | null;
   /** 窗口是否始终置顶 */
   alwaysOnTop: boolean;
+  /** 远端版本列表数据源配置（官方源始终参与，不可关闭） */
+  remoteSources: RemoteSourcesConfig;
+  /** 最近一次远端列表竞速获胜的数据源 id */
+  remotePreferred?: string | null;
 }
 
 export const emptyConfig = (): Config => ({
   vpPath: null,
   lastProjectDir: null,
   alwaysOnTop: false,
+  remoteSources: {
+    npmmirror: true,
+    tuna: true,
+    bfsu: false,
+    tencent: false,
+    huawei: false,
+  },
+  remotePreferred: null,
 });
 
 export const loadConfig = () => invoke<Config>("load_config");
@@ -89,6 +114,17 @@ export interface VpRemoteResult {
   package_managers?: Record<string, VpRemoteItem[]>;
 }
 
+export interface RemoteSourceInfo {
+  id: string;
+  label: string;
+}
+
+/** 远端列表竞速结果：数据 + 获胜数据源 */
+export interface VpRemoteEnvelope {
+  data: VpRemoteResult;
+  source: RemoteSourceInfo;
+}
+
 export interface VpNodeCurrent {
   version?: string;
   source?: string;
@@ -113,6 +149,8 @@ export interface VpPackageManagerCurrent {
 export interface VpCurrentResult {
   node?: VpNodeCurrent;
   package_manager?: VpPackageManagerCurrent;
+  /** vp 写到 stderr 的警告（如非法 engines.node），由后端带回 */
+  warnings?: string[];
 }
 
 const vpArg = (vpPath: string | null | undefined) => ({
@@ -124,7 +162,7 @@ export const vpResolve = (vpPath?: string | null) => invoke<string>("vp_resolve"
 export const vpVersion = (vpPath?: string | null) => invoke<string>("vp_version", vpArg(vpPath));
 
 /** 启动自检 / 安装 / 升级 Vite+ 的进度事件 */
-export const VP_STATUS_EVENT = "flowdeck:vp-status";
+export const VP_STATUS_EVENT = "envmanager:vp-status";
 
 export interface VpStatusPayload {
   phase: string;
@@ -172,25 +210,40 @@ export const vpEnvCurrent = (vpPath?: string | null, cwd?: string | null) =>
 export const vpEnvList = (vpPath?: string | null) =>
   invoke<VpListResult>("vp_env_list", vpArg(vpPath));
 
+/**
+ * 远端版本列表。默认多数据源竞速，首个返回完整数据的源获胜；
+ * `source` 指定单源（如 "official"），用于镜像获胜后的新鲜度校验。
+ */
 export const vpEnvListRemote = (
   vpPath?: string | null,
   selector?: string,
   lts?: boolean,
   all?: boolean,
+  source?: string | null,
 ) =>
-  invoke<VpRemoteResult>("vp_env_list_remote", {
+  invoke<VpRemoteEnvelope>("vp_env_list_remote", {
     ...vpArg(vpPath),
     selector: selector ?? null,
     lts: !!lts,
     all: !!all,
+    source: source ?? null,
   });
 
-/** `vp env install [spec]`；spec 留空时安装所选项目解析出的完整环境 */
-export const vpEnvInstall = (spec: string | null, vpPath?: string | null, cwd?: string | null) =>
+/**
+ * `vp env install [spec]`；spec 留空时安装所选项目解析出的完整环境。
+ * `remoteSource` 指定下载数据源（通常传远端列表的获胜源），留空时用上次获胜源。
+ */
+export const vpEnvInstall = (
+  spec: string | null,
+  vpPath?: string | null,
+  cwd?: string | null,
+  remoteSource?: string | null,
+) =>
   invoke<string>("vp_env_install", {
     ...vpArg(vpPath),
     spec: spec && spec.trim() ? spec.trim() : null,
     cwd: cwd ?? null,
+    remoteSource: remoteSource ?? null,
   });
 
 export const vpEnvUninstall = (spec: string, vpPath?: string | null) =>
@@ -226,6 +279,55 @@ export const vpEnvUnpin = (
     scope: scope && scope.trim() ? scope.trim() : null,
     target: target && target.trim() ? target.trim() : null,
   });
+
+// ------------------------------------------------------- Vite+ 依赖同步
+
+/** vite-plus 远端版本，含该版本配套的 @voidzero-dev/vite-plus-core 版本 */
+export interface VpPlusVersion {
+  version: string;
+  /** manifest 中 npm 别名声明的配套 core 版本；老版本可能没有 */
+  core: string | null;
+  time: string | null;
+  prerelease: boolean;
+}
+
+export interface VpPlusVersions {
+  versions: VpPlusVersion[];
+  source: string;
+  source_label: string;
+}
+
+/** 项目 package.json 中 vite-plus 相关依赖的现状 */
+export interface VpPlusState {
+  manifest: string;
+  has_vite_plus: boolean;
+  vite_plus_slot: string | null;
+  vite_plus_value: string | null;
+  vite_slot: string | null;
+  vite_value: string | null;
+  overrides_vite: string | null;
+  core_version: string | null;
+}
+
+/** 获取 vite-plus 远端版本列表（含 core 映射；后端直连 registry，不走 vp CLI） */
+export async function vpsyncVersions(): Promise<VpPlusVersions> {
+  return invoke<VpPlusVersions>("vpsync_versions");
+}
+
+/** 读取项目 package.json 中 vite-plus / vite / overrides.vite 的现状 */
+export async function vpsyncState(cwd: string): Promise<VpPlusState> {
+  return invoke<VpPlusState>("vpsync_state", { cwd });
+}
+
+/** 把项目同步到目标 vite-plus 版本（只更新 vite-plus / vite / overrides.vite） */
+export async function vpsyncApply(cwd: string, version: string): Promise<string> {
+  return invoke<string>("vpsync_apply", { cwd, version });
+}
+
+/** 在目标项目执行官方迁移 `vp migrate --no-interactive`（接入 vite-plus） */
+export async function vpsyncMigrate(cwd: string, vpPath?: string | null): Promise<string> {
+  return invoke<string>("vpsync_migrate", { vpPath: vpPath ?? null, cwd });
+}
 
 export const vpEnvDefault = (spec: string | null, unset: boolean, vpPath?: string | null) =>
   invoke<string>("vp_env_default", { ...vpArg(vpPath), spec, unset });
@@ -449,16 +551,25 @@ export interface PathAudit {
 export const envPathAudit = (vpPath?: string | null) =>
   invoke<PathAudit>("env_path_audit", vpArg(vpPath));
 
-export interface UpgradeCheck {
+/** Vite+ 自身版本统一检测结果（系统页 / 项目页共用「是否最新」单源判定） */
+export interface VpSelfCheck {
+  /** 本地 `vp --version` 版本号 */
   current: string | null;
+  /** 最新版本号（官方检查或 registry 兜底） */
   latest: string | null;
+  /** 本地版本是否已不低于 latest */
   up_to_date: boolean;
-  raw: string;
+  /** 是否满足本客户端要求的最低版本 */
+  supported: boolean;
+  /** 两条通道都没拿到结论时的原始输出 */
+  check_error: string | null;
+  /** latest 来源：`vp` = 官方 `upgrade --check`；`registry` = npm dist-tags 兜底 */
+  latest_source: string | null;
 }
 
-/** `vp upgrade --check`：只检查 Vite+ 自身是否有新版本 */
-export const vpUpgradeCheck = (vpPath?: string | null) =>
-  invoke<UpgradeCheck>("vp_upgrade_check", vpArg(vpPath));
+/** Vite+ 自身版本统一检测：本地版本 + 官方检查（解析失败时 registry 兜底），结论按路径 + 版本缓存 */
+export const vpSelfCheck = (vpPath?: string | null) =>
+  invoke<VpSelfCheck>("vp_self_check", vpArg(vpPath));
 
 /** `vp upgrade`：升级 Vite+ 自身（会改全局 CLI） */
 export const vpUpgrade = (vpPath?: string | null) =>
@@ -469,7 +580,7 @@ export const vpInstallProject = (cwd: string, vpPath?: string | null) =>
   invoke<string>("vp_install_project", { ...vpArg(vpPath), cwd });
 
 /** 安装阶段进度事件（下载 / 解压 / 校验） */
-export const INSTALL_PHASE_EVENT = "flowdeck:env-phase";
+export const INSTALL_PHASE_EVENT = "envmanager:env-phase";
 
 /* ---------------------------------------------------------------- 工具 */
 

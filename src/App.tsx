@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { APP_VERSION } from "./lib/appMeta";
 import TitleBar from "./components/TitleBar";
 import SystemView from "./components/SystemView";
@@ -110,6 +111,13 @@ export default function App() {
   const [configError, setConfigError] = useState<string | null>(null);
   const [backupPath, setBackupPath] = useState<string | null>(null);
   const [view, setView] = useState<View>("system");
+  /** 页面切换方向：沿导航顺序前进为 1，后退为 -1，用于选择横移动画方向 */
+  const [viewDir, setViewDir] = useState<1 | -1>(1);
+  /** 首次渲染走「入场动画」，之后的页面切换走「切换动画」 */
+  const viewSwitched = useRef(false);
+  const railRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  /** 左侧导航滑动指示条的位置（null 时不渲染） */
+  const [railThumb, setRailThumb] = useState<number | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [vpEnsureResult, setVpEnsureResult] = useState<VpEnsureResult | null>(null);
   const [vpEnsureBusy, setVpEnsureBusy] = useState(false);
@@ -125,6 +133,27 @@ export default function App() {
   const timers = useRef<number[]>([]);
 
   useEffect(() => () => timers.current.forEach((t) => window.clearTimeout(t)), []);
+
+  // 滑动指示条：跟随当前激活的导航项（测 DOM 实际位置，不依赖固定行高）
+  useLayoutEffect(() => {
+    const idx = NAV.findIndex((n) => n.id === view);
+    const el = railRefs.current[idx];
+    if (!el) return;
+    setRailThumb(el.offsetTop + el.offsetHeight / 2 - 10);
+  }, [view]);
+
+  /** 切换页面：记录方向，供 CSS 选择前进 / 后退的横移动画 */
+  const switchView = useCallback(
+    (next: View) => {
+      if (next === view) return;
+      viewSwitched.current = true;
+      const from = NAV.findIndex((n) => n.id === view);
+      const to = NAV.findIndex((n) => n.id === next);
+      setViewDir(to > from ? 1 : -1);
+      setView(next);
+    },
+    [view],
+  );
 
   // 窗口不可拉伸，只有工作区装不下设计尺寸时才会被收缩，用于提示分辨率 / 缩放不达标
   useEffect(() => {
@@ -206,8 +235,16 @@ export default function App() {
     try {
       const cfg = await loadConfig();
       const normalized = { ...emptyConfig(), ...cfg };
-      setConfig(normalized);
-      savedJson.current = JSON.stringify(normalized);
+      // 项目目录不跨会话保留：每次启动都清掉上次的项目地址，要求重新选择
+      const sanitized = normalized.lastProjectDir
+        ? { ...normalized, lastProjectDir: null }
+        : normalized;
+      setConfig(sanitized);
+      savedJson.current = JSON.stringify(sanitized);
+      if (sanitized !== normalized) {
+        // 立刻落盘，把持久化里的旧地址也清掉；失败不影响本次会话，下次启动会再清一次
+        void saveConfig(sanitized).catch(() => {});
+      }
       setConfigError(null);
       setBackupPath(null);
     } catch (e) {
@@ -308,6 +345,26 @@ export default function App() {
     window.addEventListener("pagehide", onPageHide);
     return () => window.removeEventListener("pagehide", onPageHide);
   }, []);
+
+  // 关闭动画：拦下关闭请求，先把未落盘的配置写完、播一段淡出，再真正销毁窗口。
+  // 标题栏关闭按钮与设置页「退出」都走 win.close()，因此统一进入这里。
+  useEffect(() => {
+    const win = getCurrentWindow();
+    let closing = false;
+    const unlisten = win.onCloseRequested((event) => {
+      if (closing) return;
+      closing = true;
+      event.preventDefault();
+      flushRef.current();
+      document.documentElement.classList.add("app-closing");
+      window.setTimeout(() => {
+        void win.destroy().catch(() => undefined);
+      }, 220);
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, []);
   const patch = useCallback(
     (p: Partial<Config>) => {
       if (!config) return;
@@ -382,11 +439,17 @@ export default function App() {
       />
       <div className="workspace">
         <nav className="rail" aria-label="主导航">
-          {NAV.map((item) => (
+          {railThumb !== null ? (
+            <span className="rail-thumb" style={{ top: railThumb }} aria-hidden="true" />
+          ) : null}
+          {NAV.map((item, i) => (
             <button
               key={item.id}
+              ref={(el) => {
+                railRefs.current[i] = el;
+              }}
               className={`rail-item ${view === item.id ? "active" : ""}`}
-              onClick={() => setView(item.id)}
+              onClick={() => switchView(item.id)}
               title={item.label}
               aria-current={view === item.id ? "page" : undefined}
             >
@@ -399,12 +462,17 @@ export default function App() {
           <div className="rail-foot">v{APP_VERSION}</div>
         </nav>
 
-        <main className="content content-env">
+        <main
+          className={`content content-env ${viewDir === 1 ? "dir-forward" : "dir-back"}`}
+          key={view}
+          data-switch={viewSwitched.current ? "true" : "false"}
+        >
           {view === "settings" ? (
             <SettingsView
               config={config}
               notify={notify}
               onToggleAlwaysOnTop={toggleAlwaysOnTop}
+              onConfigChange={(next) => void persist(next)}
               vpPath={config.vpPath ?? null}
               ensure={vpEnsureResult}
               ensureBusy={vpEnsureBusy}
@@ -428,6 +496,8 @@ export default function App() {
               projectDir={config.lastProjectDir ?? null}
               onProjectDirChange={(dir) => patch({ lastProjectDir: dir })}
               notify={notify}
+              ensure={vpEnsureResult}
+              ensureBusy={vpEnsureBusy}
             />
           )}
         </main>

@@ -6,12 +6,13 @@ import {
   vpCancel,
   type PathAudit,
   type PinReport,
+  type RemoteSourceInfo,
   type VpCurrentResult,
   type VpListResult,
   type VpRemoteItem,
   type VpRemoteResult,
 } from "./api";
-import { displayVersion, parseSemver } from "./version";
+import { compareDesc, displayVersion, parseSemver } from "./version";
 import type { IconName } from "../components/Icon";
 import type { StatusTone } from "../components/StatusCard";
 
@@ -43,6 +44,8 @@ export const REVALIDATE_MS = 30_000;
 export const TTL_REMOTE = 5 * 60_000;
 /** 远端请求超过这个时间给出「网络较慢」提示 */
 export const REMOTE_SLOW_MS = 20_000;
+/** 远端请求失败后的自动重试冷却：过了这个时间允许再次自动拉取，而不是一直卡在失败态 */
+export const REMOTE_RETRY_MS = 30_000;
 
 const NODE_MIN_LTS_MAJOR = 18;
 
@@ -78,31 +81,72 @@ export function pathInside(parent: string, child: string): boolean {
   return b === a || b.startsWith(a + "\\");
 }
 
-const REMOTE_CACHE_PREFIX = "flowdeck.remote.";
+const REMOTE_CACHE_PREFIX = "envmanager.remote.";
 
-export function readRemoteCache(key: string): { at: number; data: VpRemoteResult } | null {
+export function readRemoteCache(
+  key: string,
+): { at: number; data: VpRemoteResult; source?: RemoteSourceInfo } | null {
   try {
     const raw = localStorage.getItem(REMOTE_CACHE_PREFIX + key);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { at?: unknown; data?: VpRemoteResult };
+    const parsed = JSON.parse(raw) as {
+      at?: unknown;
+      data?: VpRemoteResult;
+      source?: RemoteSourceInfo;
+    };
     if (typeof parsed.at !== "number" || !parsed.data) return null;
-    return { at: parsed.at, data: parsed.data };
+    return { at: parsed.at, data: parsed.data, source: parsed.source };
   } catch {
     return null;
   }
 }
 
-export function writeRemoteCache(key: string, data: VpRemoteResult) {
+export function writeRemoteCache(key: string, data: VpRemoteResult, source?: RemoteSourceInfo) {
   try {
-    localStorage.setItem(REMOTE_CACHE_PREFIX + key, JSON.stringify({ at: Date.now(), data }));
+    localStorage.setItem(
+      REMOTE_CACHE_PREFIX + key,
+      JSON.stringify({ at: Date.now(), data, source }),
+    );
   } catch {
     /* 存储配额不足时静默忽略 */
   }
 }
 
+/** 取出某个工具列表里标记为 latest 的版本号 */
+function latestVersionOf(data: VpRemoteResult, selector: string): string | null {
+  const items = selector === "node" ? data.node : data.package_managers?.[selector];
+  return items?.find((i) => i.latest)?.version ?? null;
+}
+
+function itemCountOf(data: VpRemoteResult, selector: string): number {
+  const items = selector === "node" ? data.node : data.package_managers?.[selector];
+  return items?.length ?? 0;
+}
+
+/**
+ * candidate 是否比 current 更新：先比 latest 版本号，版本相同比条目数。
+ * 用于镜像获胜后向官方源做新鲜度校验——镜像可能同步滞后，
+ * 官方一旦返回更新的数据就替换展示。
+ */
+export function isNewerRemote(
+  current: VpRemoteResult,
+  candidate: VpRemoteResult,
+  selector: string,
+): boolean {
+  const cur = latestVersionOf(current, selector);
+  const next = latestVersionOf(candidate, selector);
+  if (cur && next) {
+    const cmp = compareDesc(next, cur);
+    if (cmp !== 0) return cmp < 0;
+  } else if (next && !cur) {
+    return true;
+  }
+  return itemCountOf(candidate, selector) > itemCountOf(current, selector);
+}
+
 /* ------------------------------------------------------- 环境变更版本号 */
 
-const REVISION_KEY = "flowdeck.envRevision";
+const REVISION_KEY = "envmanager.envRevision";
 
 /**
  * 每次成功执行会改变环境 / pin 的操作后刷新。
@@ -129,7 +173,7 @@ export function bumpEnvRevision() {
 
 /* --------------------------------------------------- 已安装列表本地快照 */
 
-const LOCAL_CACHE_PREFIX = "flowdeck.installed.";
+const LOCAL_CACHE_PREFIX = "envmanager.installed.";
 
 export interface InstalledSnapshot {
   at: number;
@@ -188,7 +232,7 @@ export function sameSnapshot(a: unknown, b: unknown): boolean {
 
 /* ------------------------------------------------------- 项目页本地快照 */
 
-const PROJECT_CACHE_PREFIX = "flowdeck.project.";
+const PROJECT_CACHE_PREFIX = "envmanager.project.";
 
 export interface ProjectSnapshot {
   at: number;
@@ -241,6 +285,36 @@ export function classifyFailure(message: string): { label: string; tip: string }
     return {
       label: "系统工具链模式",
       tip: "检测到 VP_ENV_FORBIDDEN=1：vp 不再下载或管理 Node.js / 包管理器。取消该环境变量后重试。",
+    };
+  }
+  if (
+    s.includes("packagemanagerintegrityunavailable") ||
+    s.includes("dist.integrity") ||
+    s.includes("integrity")
+  ) {
+    return {
+      label: "软件包完整性校验失败",
+      tip: "Vite+ 1.8.0 起未固定版本的包管理器下载会校验 registry 的 dist.integrity。请确认镜像返回该字段，或切换数据源 / 稍后重试。",
+    };
+  }
+  if (
+    s.includes("not a valid semver range") ||
+    s.includes("configuration error") ||
+    s.includes("devengines.runtime.version")
+  ) {
+    return {
+      label: "项目环境配置错误",
+      tip: "devEngines.runtime.version 自 Vite+ 1.8.0 起只接受 semver 版本 / 范围（lts、latest 无效）。改用具体版本，或把别名写到 .node-version / .nvmrc，或执行 vp env pin lts。",
+    };
+  }
+  if (
+    s.includes("not on path") ||
+    s.includes("not available on path") ||
+    s.includes("install the global vp")
+  ) {
+    return {
+      label: "包管理器不在 PATH",
+      tip: "未检测到全局 vp 时，Vite+ 1.8.0 不再自动下载包管理器。请把 pnpm / npm / Yarn / Bun 加入 PATH，或安装全局 Vite+ 后重试。",
     };
   }
   if (
