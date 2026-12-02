@@ -1,5 +1,6 @@
 mod config;
 mod pin;
+mod update;
 mod vp;
 mod vpsync;
 
@@ -486,33 +487,53 @@ async fn vp_env_pin(
     let vp = vp::resolve(vp_path.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = vp::try_lock_env()?;
+        let dir = PathBuf::from(cwd);
+        let target_name = target.as_deref().unwrap_or("");
+        let vp_specs: Vec<String> = specs
+            .iter()
+            .filter(|spec| match target_name {
+                "node-version" | "nvmrc" => {
+                    let name = pin::split_spec(spec).0;
+                    name == "node"
+                }
+                "package-manager" => {
+                    let name = pin::split_spec(spec).0;
+                    name != "node"
+                }
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        if vp_specs.is_empty() {
+            return Err("当前写入目标没有可交给 vp 固定的版本。".to_string());
+        }
+        let (manifest_path, manifest_created) = pin::ensure_manifest(&dir)?;
         let args = vp::env_pin_args(
-            &specs,
+            &vp_specs,
             target.as_deref(),
             force.unwrap_or(false),
             no_install.unwrap_or(false),
         );
-        let dir = PathBuf::from(cwd);
-        let out = vp::run(&vp, &args, Some(dir.as_path()), vp::TIMEOUT_LONG)?;
-        // `vp env pin` 只写单一目标（如 packageManager）；这里把 package.json 中
-        // 已存在的其它同工具版本字段（devEngines / engines / volta / packageManager）
-        // 一并同步到固定值，保证固定后所有地方版本一致
-        let mut output = out;
-        match pin::sync_pin_fields(&dir, &specs) {
-            Ok(outcome) => {
-                if !outcome.changes.is_empty() {
-                    output.push_str("\n\n已同步 package.json 版本字段：");
-                    for line in pin::changes_as_lines(&outcome.changes) {
-                        output.push_str(&format!("\n  {line}"));
-                    }
-                }
-                for note in outcome.notes {
-                    output.push_str(&format!("\n\n{note}"));
-                }
-            }
+        let mut output = match vp::run(&vp, &args, Some(dir.as_path()), vp::TIMEOUT_LONG) {
+            Ok(out) => out,
             Err(e) => {
-                output.push_str(&format!("\n\n警告：package.json 版本字段同步失败：{e}"));
+                if manifest_created {
+                    let _ = std::fs::remove_file(&manifest_path);
+                }
+                return Err(e);
             }
+        };
+        // 文本目标只交给 vp 写 Node，packageManager 目标只交给 vp 写包管理器；
+        // 完整 Vite+ 配置与其它已有版本字段统一在这里补齐。
+        let outcome = pin::sync_pin_fields(&dir, &specs)?;
+        if !outcome.changes.is_empty() {
+            output.push_str("\n\n已同步 package.json 版本字段：");
+            for line in pin::changes_as_lines(&outcome.changes) {
+                output.push_str(&format!("\n  {line}"));
+            }
+        }
+        for note in outcome.notes {
+            output.push_str(&format!("\n\n{note}"));
         }
         Ok(output)
     })
@@ -1156,7 +1177,10 @@ pub fn run() {
             vp_upgrade_latest,
             vp_install_project,
             set_always_on_top,
-            quit_app
+            quit_app,
+            update::app_version,
+            update::app_update_manifest,
+            update::app_update_probe
         ])
         .manage(config::ConfigStore::new())
         .build(tauri::generate_context!())

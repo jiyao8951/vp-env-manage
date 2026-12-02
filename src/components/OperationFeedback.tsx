@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import Icon from "./Icon";
+import { useI18n } from "../lib/i18n";
 
 type Tone = "error" | "success" | "warn";
 
@@ -15,6 +16,7 @@ interface FeedbackProps {
 
 /** 固定的操作结果位：成功 / 失败都在同一位置展示，失败保留原文 */
 export function OperationFeedback({ tone, title, detail, note, actions, onClose }: FeedbackProps) {
+  const { t } = useI18n();
   return (
     <div className={`op-feedback tone-${tone}`} role={tone === "error" ? "alert" : "status"}>
       <div className="op-feedback-head">
@@ -30,7 +32,7 @@ export function OperationFeedback({ tone, title, detail, note, actions, onClose 
           {onClose ? (
             <button className="btn ghost sm" onClick={onClose}>
               <Icon name="x" size={12} />
-              关闭
+              {t("关闭")}
             </button>
           ) : null}
         </div>
@@ -68,6 +70,7 @@ function formatElapsed(ms: number): string {
 
 /** 长操作进度：显示已耗时与阶段，并提供「取消」（会终止进程树）入口 */
 export function OperationProgress({ label, startedAt, onCancel, cancelled, stage }: ProgressProps) {
+  const { t } = useI18n();
   const [elapsed, setElapsed] = useState(0);
 
   useEffect(() => {
@@ -85,17 +88,20 @@ export function OperationProgress({ label, startedAt, onCancel, cancelled, stage
       <span className="spinner dark" aria-hidden="true" />
       <div className="op-progress-body">
         <div className="op-progress-title">
-          正在执行：{label}
-          <span className="op-progress-elapsed" title="已耗时">
+          {t("正在执行：{label}", { label })}
+          <span className="op-progress-elapsed" title={t("已耗时")}>
             {formatElapsed(elapsed)}
           </span>
         </div>
         <div className="op-progress-desc">
           {cancelled
-            ? "正在终止进程树并确认退出；结束后会如实反馈是否有残留，并自动刷新状态。"
+            ? t("正在终止进程树并确认退出；结束后会如实反馈是否有残留，并自动刷新状态。")
             : stage
-              ? `${PHASE_LABELS[stage.phase] ?? stage.phase}：${stage.message || "进行中"}`
-              : "安装 / 清理可能需要几分钟，请勿重复点击。"}
+              ? t("{phase}：{message}", {
+                  phase: t(PHASE_LABELS[stage.phase] ?? stage.phase),
+                  message: t(stage.message || "进行中"),
+                })
+              : t("安装 / 清理可能需要几分钟，请勿重复点击。")}
         </div>
         <div className="op-progress-track" aria-hidden="true">
           <span />
@@ -103,7 +109,7 @@ export function OperationProgress({ label, startedAt, onCancel, cancelled, stage
       </div>
       {onCancel ? (
         <button className="btn sm danger" onClick={onCancel} disabled={cancelled}>
-          {cancelled ? "正在取消…" : "取消"}
+          {cancelled ? t("正在取消…") : t("取消")}
         </button>
       ) : null}
     </div>

@@ -27,6 +27,7 @@ import {
   type VpCandidate,
   type VpCurrentResult,
   type VpEnsureResult,
+  type VpInstalledItem,
   type VpListResult,
   type VpPlusState,
   type VpPlusVersions,
@@ -48,7 +49,6 @@ import {
   readInstalledCache,
   readProjectCache,
   sameSnapshot,
-  specFor,
   useVpOps,
   writeProjectCache,
   type Notify,
@@ -56,6 +56,7 @@ import {
 import Icon from "./Icon";
 import { OperationFeedback, OperationProgress } from "./OperationFeedback";
 import StatusCard from "./StatusCard";
+import { useI18n, type Translate } from "../lib/i18n";
 
 interface Props {
   vpPath: string | null;
@@ -66,6 +67,24 @@ interface Props {
   /** App 启动自检结果（与系统页同一来源）：Vite+ 未就绪时停用本页写入操作 */
   ensure: VpEnsureResult | null;
   ensureBusy: boolean;
+}
+
+interface PinDialogSelection {
+  nodeVersion: string;
+  pmName: string;
+  pmVersion: string;
+}
+
+function preferredInstalledVersion(
+  items: VpInstalledItem[] | undefined,
+  preferred?: string | null,
+): string {
+  const wanted = preferred ? displayVersion(preferred) : null;
+  const selected =
+    (wanted ? items?.find((item) => displayVersion(item.version) === wanted) : undefined) ??
+    items?.find((item) => item.default) ??
+    items?.[0];
+  return selected ? displayVersion(selected.version) : "";
 }
 
 async function confirm(message: string, title: string): Promise<boolean> {
@@ -80,15 +99,15 @@ async function confirm(message: string, title: string): Promise<boolean> {
 const vpPlusAliasOf = (core: string) => `npm:@voidzero-dev/vite-plus-core@${core}`;
 
 /** 把预览结果压成确认框里的一句话，避免再单独做一步「变更预览 + 确认写入」 */
-function describeChanges(changes: PinChange[]): string {
-  if (!changes.length) return "未检测到需要变更的文件";
+function describeChanges(changes: PinChange[], t: Translate): string {
+  if (!changes.length) return t("未检测到需要变更的文件");
   const label: Record<string, string> = {
     create: "新建",
     update: "修改",
     remove: "移除",
     unchanged: "无变化",
   };
-  return changes.map((c) => `${label[c.action] ?? c.action} ${c.path}`).join("\n");
+  return changes.map((c) => `${t(label[c.action] ?? c.action)} ${c.path}`).join("\n");
 }
 
 /** vite-plus 远端版本列表的本地缓存（结构与 readRemoteCache 相同，但数据形状不同） */
@@ -127,6 +146,7 @@ export default function ProjectView({
   ensure,
   ensureBusy,
 }: Props) {
+  const { t } = useI18n();
   const hasDir = !!projectDir && !!projectDir.trim();
   /** L1 检查（vp 存在、身份正确且 ≥ 最低版本）：未通过时本页写入操作全部停用 */
   const vpReady = !!ensure?.ok && !!ensure?.compliant;
@@ -142,6 +162,7 @@ export default function ProjectView({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [projectCopies, setProjectCopies] = useState<VpCandidate[]>([]);
   const [pinTarget, setPinTarget] = useState("");
+  const [pinDialog, setPinDialog] = useState<PinDialogSelection | null>(null);
   const [unpinScope, setUnpinScope] = useState("");
   const [unpinTarget, setUnpinTarget] = useState("");
 
@@ -274,7 +295,7 @@ export default function ProjectView({
 
   const needDir = (): boolean => {
     if (hasDir) return true;
-    notify("error", "请先选择项目目录");
+    notify("error", t("请先选择项目目录"));
     return false;
   };
 
@@ -283,41 +304,70 @@ export default function ProjectView({
       const dir = await pickProjectDir(projectDir);
       if (dir) onProjectDirChange(dir);
     } catch (e) {
-      notify("error", "选择目录失败", errText(e));
+      notify("error", t("选择目录失败"), errText(e));
     }
   };
 
   /* ------------------------------------------------------------ 版本操作 */
 
-  /** 点版本行「固定到项目」：预览只用于生成确认文案与备份清单，不再多一步 UI */
-  const doPinVersion = async (spec: string) => {
+  const openPinDialog = (selector: string, clickedVersion: string) => {
+    const pmIds = SELECTORS.filter((s) => !s.isNode).map((s) => s.id);
+    const currentPmName = current?.package_manager?.name?.toLowerCase() ?? "";
+    const currentPmItems = installed?.package_managers?.[currentPmName];
+    const fallbackPmName =
+      pmIds.find((id) => installed?.package_managers?.[id]?.some((item) => item.default)) ??
+      pmIds.find((id) => (installed?.package_managers?.[id]?.length ?? 0) > 0) ??
+      "npm";
+    const pmName =
+      selector === "node" ? (currentPmItems?.length ? currentPmName : fallbackPmName) : selector;
+    const preferredPmVersion = pmName === currentPmName ? current?.package_manager?.version : null;
+    setPinDialog({
+      nodeVersion:
+        selector === "node"
+          ? clickedVersion
+          : preferredInstalledVersion(installed?.node, current?.node?.version),
+      pmName,
+      pmVersion:
+        selector === "node"
+          ? preferredInstalledVersion(installed?.package_managers?.[pmName], preferredPmVersion)
+          : clickedVersion,
+    });
+  };
+
+  const doPinVersion = async (selection: PinDialogSelection) => {
     if (!needDir()) return;
+    const specs = [`node@${selection.nodeVersion}`, `${selection.pmName}@${selection.pmVersion}`];
+    const summary = `Node.js ${selection.nodeVersion} + ${selection.pmName} ${selection.pmVersion}`;
     try {
-      const changes = await pinPreview(projectDir!, [spec], pinTarget || null, false);
+      const changes = await pinPreview(projectDir!, specs, pinTarget || null, false);
       const outside = changes.some((c) => !pathInside(projectDir!, c.path));
       const ok = await confirm(
-        `将把 ${spec} 固定到当前项目：\n${projectDir}\n\n${describeChanges(changes)}${
-          outside
-            ? "\n\n注意：有文件位于项目目录之外（上层 workspace 根），会影响该目录下的其它项目。"
-            : ""
-        }\n\n执行前会自动备份将被修改的文件。`,
-        "固定到当前项目",
+        t(
+          "将把 {summary} 固定到当前项目：\n{projectDir}\n\n{changes}{outside}\n\n执行前会自动备份将被修改的文件。",
+          {
+            summary,
+            projectDir: projectDir!,
+            changes: describeChanges(changes, t),
+            outside: outside
+              ? `\n\n${t("注意：有文件位于项目目录之外（上层 workspace 根），会影响该目录下的其它项目。")}`
+              : "",
+          },
+        ),
+        t("固定到当前项目"),
       );
       if (!ok) return;
+      setPinDialog(null);
       const changed = changes.filter((c) => c.action !== "unchanged");
-      if (changed.length) {
-        // 备份静默执行，不再单独弹提示
-        await pinBackup(changed.map((c) => c.path));
-      }
+      if (changed.length) await pinBackup(changed.map((c) => c.path));
       const done = await ops.runOp(
-        `固定 ${spec} 到项目`,
-        () => vpEnvPin(projectDir!, [spec], vpPath, pinTarget || null, false, false),
+        t("固定 {summary} 到项目", { summary }),
+        () => vpEnvPin(projectDir!, specs, vpPath, pinTarget || null, false, false),
         undefined,
         true,
       );
       if (done) void refresh(true);
     } catch (e) {
-      notify("error", "固定到项目失败", errText(e));
+      notify("error", t("固定到项目失败"), errText(e));
     }
   };
 
@@ -330,8 +380,11 @@ export default function ProjectView({
           ? ["pnpm@0", "npm@0", "yarn@0", "bun@0"]
           : [`${unpinScope}@0`];
     const ok = await confirm(
-      `将取消当前项目的固定（${unpinScope || "全部"}）：\n${projectDir}\n\n执行前会自动备份被修改的文件。`,
-      "取消项目固定",
+      t("将取消当前项目的固定（{scope}）：\n{projectDir}\n\n执行前会自动备份被修改的文件。", {
+        scope: unpinScope || t("全部"),
+        projectDir: projectDir!,
+      }),
+      t("取消项目固定"),
     );
     if (!ok) return;
     try {
@@ -342,7 +395,7 @@ export default function ProjectView({
       /* 预览失败不阻断 unpin，实际写入以 vp 输出为准 */
     }
     await ops.runOp(
-      "取消项目固定",
+      t("取消项目固定"),
       () => vpEnvUnpin(projectDir!, unpinScope || null, vpPath, unpinTarget || null),
       undefined,
       true,
@@ -352,12 +405,14 @@ export default function ProjectView({
   const doInstallProjectEnv = async () => {
     if (!needDir()) return;
     const ok = await confirm(
-      `将按此项目的固定配置安装完整的 Node.js 与包管理器环境：\n${projectDir}`,
-      "安装项目环境",
+      t("将按此项目的固定配置安装完整的 Node.js 与包管理器环境：\n{projectDir}", {
+        projectDir: projectDir!,
+      }),
+      t("安装项目环境"),
     );
     if (ok) {
       await ops.runOp(
-        "安装项目环境",
+        t("安装项目环境"),
         () => vpEnvInstall(null, vpPath, projectDir),
         undefined,
         true,
@@ -368,12 +423,19 @@ export default function ProjectView({
   const doInstallProjectDeps = async () => {
     if (!needDir()) return;
     const ok = await confirm(
-      `将在此项目目录执行 vp install（安装 package.json 依赖）：\n${projectDir}\n\n` +
-        `这不会安装 Node.js / 包管理器；需要它们时请用「安装项目环境」。`,
-      "安装项目依赖",
+      t(
+        "将在此项目目录执行 vp install（安装 package.json 依赖）：\n{projectDir}\n\n这不会安装 Node.js / 包管理器；需要它们时请用「安装项目环境」。",
+        { projectDir: projectDir! },
+      ),
+      t("安装项目依赖"),
     );
     if (ok) {
-      await ops.runOp("安装项目依赖", () => vpInstallProject(projectDir!, vpPath), undefined, true);
+      await ops.runOp(
+        t("安装项目依赖"),
+        () => vpInstallProject(projectDir!, vpPath),
+        undefined,
+        true,
+      );
     }
   };
 
@@ -564,15 +626,20 @@ export default function ProjectView({
       lines.push(`overrides.vite: ${vpPlusState.overrides_vite} → ${alias}`);
     }
     const ok = await confirm(
-      `将把项目的 Vite+ 依赖对齐到本机 CLI 版本 vite-plus ${vpSyncTarget}` +
-        `（配套 @voidzero-dev/vite-plus-core@${vpSyncTargetCore}）：\n${projectDir}\n\n` +
-        `${lines.join("\n") || "（字段无变化）"}\n\n` +
-        `其它依赖保持不动；执行前会自动备份 package.json。完成后请点「安装项目依赖」生效。`,
-      "Vite+ 依赖同步",
+      t(
+        "将把项目的 Vite+ 依赖对齐到本机 CLI 版本 vite-plus {version}（配套 @voidzero-dev/vite-plus-core@{core}）：\n{projectDir}\n\n{changes}\n\n其它依赖保持不动；执行前会自动备份 package.json。完成后请点「安装项目依赖」生效。",
+        {
+          version: vpSyncTarget,
+          core: vpSyncTargetCore,
+          projectDir: projectDir!,
+          changes: lines.join("\n") || t("（字段无变化）"),
+        },
+      ),
+      t("Vite+ 依赖同步"),
     );
     if (!ok) return;
     const done = await ops.runOp(
-      `同步 vite-plus 到 ${vpSyncTarget}`,
+      t("同步 vite-plus 到 {version}", { version: vpSyncTarget }),
       () => vpsyncApply(projectDir!, vpSyncTarget),
       (out) => out,
     );
@@ -623,11 +690,11 @@ export default function ProjectView({
   const doVpMigrate = async () => {
     if (!needDir()) return;
     const ok = await confirm(
-      `将在项目目录执行官方迁移命令 vp migrate --no-interactive：\n${projectDir}\n\n` +
-        `迁移会把项目接入 vite-plus（依赖改写、配置与锁文件由 vp 官方完成）；` +
-        `建议项目使用 Vite 7+ / Vitest 4+。完成后请点「安装项目依赖」。\n\n` +
-        `迁移会修改 package.json 等文件，请先保存或提交当前改动。`,
-      "接入 vite-plus",
+      t(
+        "将在项目目录执行官方迁移命令 vp migrate --no-interactive：\n{projectDir}\n\n迁移会把项目接入 vite-plus（依赖改写、配置与锁文件由 vp 官方完成）；建议项目使用 Vite 7+ / Vitest 4+。完成后请点「安装项目依赖」。\n\n迁移会修改 package.json 等文件，请先保存或提交当前改动。",
+        { projectDir: projectDir! },
+      ),
+      t("接入 vite-plus"),
     );
     if (!ok) return;
     setMigrateOpen(true);
@@ -640,14 +707,14 @@ export default function ProjectView({
     try {
       const out = await vpsyncMigrate(projectDir!, vpPath);
       setMigrateFinished({ ok: true, cancelled: false, text: out });
-      notify("success", "已完成 vp migrate", "接下来请点「安装项目依赖」");
+      notify("success", t("已完成 vp migrate"), t("接下来请点「安装项目依赖」"));
       void refreshVpPlusState();
       void refresh(true);
     } catch (e) {
       const text = errText(e);
       const cancelled = text.includes("取消");
       setMigrateFinished({ ok: false, cancelled, text });
-      if (!cancelled) notify("error", "vp migrate 失败", text);
+      if (!cancelled) notify("error", t("vp migrate 失败"), text);
     } finally {
       setMigrateRunning(false);
       setMigrateStartedAt(null);
@@ -698,8 +765,8 @@ export default function ProjectView({
           <Icon name="pin" size={18} />
         </span>
         <div>
-          <h2 className="page-title">项目</h2>
-          <p className="page-desc">先在「系统」页装好版本，再在这里固定到当前项目</p>
+          <h2 className="page-title">{t("项目")}</h2>
+          <p className="page-desc">{t("先在「系统」页装好版本，再在这里固定到当前项目")}</p>
         </div>
       </div>
       <div className="page-actions">
@@ -709,7 +776,7 @@ export default function ProjectView({
           disabled={!!ops.busy || !hasDir}
         >
           <Icon name="refresh" size={13} />
-          刷新
+          {t("刷新")}
         </button>
       </div>
     </div>
@@ -725,17 +792,17 @@ export default function ProjectView({
           <Icon name="folder" size={16} />
         </span>
         <div className="project-main">
-          <span className="project-label">当前项目</span>
+          <span className="project-label">{t("当前项目")}</span>
           {hasDir ? (
             <code className="project-path path-text" title={projectDir ?? undefined}>
               {projectDir}
             </code>
           ) : (
-            <span className="project-text muted">尚未选择项目目录</span>
+            <span className="project-text muted">{t("尚未选择项目目录")}</span>
           )}
         </div>
         <button className="btn sm" onClick={() => void pickDir()}>
-          {hasDir ? "更换目录" : "选择目录"}
+          {hasDir ? t("更换目录") : t("选择目录")}
         </button>
       </section>
 
@@ -744,15 +811,17 @@ export default function ProjectView({
       {!vpReady && !ensureBusy ? (
         <OperationFeedback
           tone="warn"
-          title="Vite+ 环境未就绪，本页写入操作已停用"
-          detail={ensure?.error ?? "启动自检未通过。"}
-          note="固定 / 取消固定 / 安装等操作依赖全局 Vite+ CLI；请先到「系统」页完成安装或升级，然后点本页「刷新」重试。"
+          title={t("Vite+ 环境未就绪，本页写入操作已停用")}
+          detail={ensure?.error ?? t("启动自检未通过。")}
+          note={t(
+            "固定 / 取消固定 / 安装等操作依赖全局 Vite+ CLI；请先到「系统」页完成安装或升级，然后点本页「刷新」重试。",
+          )}
         />
       ) : null}
 
       {ops.busy ? (
         <OperationProgress
-          label={ops.busy}
+          label={t(ops.busy)}
           startedAt={ops.busySince}
           cancelled={ops.opCancelled}
           stage={ops.installStage}
@@ -763,12 +832,15 @@ export default function ProjectView({
       {ops.opError && !ops.busy ? (
         <OperationFeedback
           tone="error"
-          title={`操作失败：${ops.opError.label}`}
+          title={t("操作失败：{label}", { label: t(ops.opError.label) })}
           detail={ops.opError.message}
-          note={`失败分类：${ops.failureInfo?.label ?? "未知失败"}。${ops.failureInfo?.tip ?? ""}`}
+          note={t("失败分类：{label}。{tip}", {
+            label: t(ops.failureInfo?.label ?? "未知失败"),
+            tip: t(ops.failureInfo?.tip ?? ""),
+          })}
           actions={
             <button className="btn sm" onClick={() => void ops.retry()}>
-              重试
+              {t("重试")}
             </button>
           }
           onClose={ops.clearError}
@@ -782,34 +854,38 @@ export default function ProjectView({
             <span className="empty-state-icon">
               <Icon name="folder" size={22} />
             </span>
-            <div className="empty-state-title">请先选择项目</div>
+            <div className="empty-state-title">{t("请先选择项目")}</div>
             <div className="empty-state-desc">
-              本页只展示并修改所选项目的环境：解析 pin、固定版本、安装项目环境或依赖。
+              {t("本页只展示并修改所选项目的环境：解析 pin、固定版本、安装项目环境或依赖。")}
             </div>
             <button className="btn primary sm" onClick={() => void pickDir()}>
-              选择项目目录
+              {t("选择项目目录")}
             </button>
           </div>
         ) : null}
         <>
           <div className="status-cards">
             <StatusCard
-              label="当前项目 Node"
+              label={t("当前项目 Node")}
               icon={nodeMissing ? "alert" : TONE_ICON.ok}
               tone={nodeMissing ? "warn" : current?.node?.version ? "ok" : "neutral"}
               value={current?.node?.version ? displayVersion(current.node.version) : "—"}
-              sub={nodeMissing ? "该版本尚未安装" : `来源：${current?.node?.source ?? "—"}`}
+              sub={
+                nodeMissing
+                  ? t("该版本尚未安装")
+                  : t("来源：{source}", { source: current?.node?.source ?? "—" })
+              }
               hint={current?.node?.source_path}
             />
             <StatusCard
-              label="生效 pin"
+              label={t("生效 pin")}
               icon="pin"
               tone={effectivePins.length ? "ok" : "neutral"}
-              value={`${effectivePins.length} 条`}
-              sub={effectivePins.length ? "项目或其上层目录的固定" : "未固定，使用全局默认"}
+              value={t("{count} 条", { count: effectivePins.length })}
+              sub={effectivePins.length ? t("项目或其上层目录的固定") : t("未固定，使用全局默认")}
             />
             <StatusCard
-              label="包管理器"
+              label={t("包管理器")}
               icon="sliders"
               tone={current?.package_manager?.version ? "ok" : "neutral"}
               value={
@@ -817,14 +893,16 @@ export default function ProjectView({
                   ? `${current.package_manager.name ?? "—"} ${current.package_manager.version ?? ""}`.trim()
                   : "—"
               }
-              sub={`来源：${current?.package_manager?.source ?? "—"}`}
+              sub={t("来源：{source}", { source: current?.package_manager?.source ?? "—" })}
             />
             <StatusCard
-              label="托管模式"
+              label={t("托管模式")}
               icon="layers"
               tone={mode.tone}
-              value={mode.label}
-              sub={`项目根：${current?.node?.project_root ?? current?.package_manager?.project_root ?? "—"}`}
+              value={t(mode.label)}
+              sub={t("项目根：{path}", {
+                path: current?.node?.project_root ?? current?.package_manager?.project_root ?? "—",
+              })}
             />
           </div>
 
@@ -833,35 +911,39 @@ export default function ProjectView({
             <div className="split-col split-main">
               <section className="panel project-version-panel">
                 <div className="panel-head">
-                  系统已安装版本
-                  <span className="tag plain">操作仅作用于当前项目</span>
+                  {t("系统已安装版本")}
+                  <span className="tag plain">{t("操作仅作用于当前项目")}</span>
                 </div>
 
                 <div className="toolbar compact">
-                  <span className="muted small">写入目标</span>
+                  <span className="muted small">{t("写入目标")}</span>
                   <select
                     className="select"
                     style={{ width: 150 }}
                     value={pinTarget}
                     onChange={(e) => setPinTarget(e.target.value)}
-                    title="点「固定到项目」时写入哪个文件 / 字段；自动时由 Vite+ 判断"
+                    title={t("点「固定到项目」时写入哪个文件 / 字段；自动时由 Vite+ 判断")}
                   >
-                    {PIN_TARGETS.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.label}
+                    {PIN_TARGETS.map((target) => (
+                      <option key={target.id} value={target.id}>
+                        {t(target.label)}
                       </option>
                     ))}
                   </select>
-                  <span className="muted small">需要新版本请先到「系统」页安装</span>
+                  <span className="muted small">{t("需要新版本请先到「系统」页安装")}</span>
                 </div>
 
                 {/* L1 未通过时环境读取必然失败，根因已在页面顶部说明，这里不再重复 */}
                 {loadError && vpReady ? (
-                  <div className="inline-warn danger">项目环境读取失败：{loadError}</div>
+                  <div className="inline-warn danger">
+                    {t("项目环境读取失败：{error}", { error: loadError })}
+                  </div>
                 ) : null}
 
                 {currentWarnings.length ? (
-                  <div className="inline-warn">{currentWarnings.join("；")}</div>
+                  <div className="inline-warn">
+                    {currentWarnings.map((warning) => t(warning)).join(t("；"))}
+                  </div>
                 ) : null}
 
                 <div className="list-scroll">
@@ -877,7 +959,9 @@ export default function ProjectView({
                           <div className="major-head">
                             <span className="major-title">{s.label}</span>
                             <span className="major-bar" />
-                            <span className="major-count">{items.length} 个</span>
+                            <span className="major-count">
+                              {t("{count} 个", { count: items.length })}
+                            </span>
                           </div>
                           <div className="list">
                             {items.length ? (
@@ -887,19 +971,21 @@ export default function ProjectView({
                                 return (
                                   <div className="list-row" key={`${s.id}-${v}`}>
                                     <span className="v">{v}</span>
-                                    {i.default ? <span className="tag ok">系统默认</span> : null}
+                                    {i.default ? (
+                                      <span className="tag ok">{t("系统默认")}</span>
+                                    ) : null}
                                     {already ? (
-                                      <span className="tag accent">当前项目在用</span>
+                                      <span className="tag accent">{t("当前项目在用")}</span>
                                     ) : null}
                                     <div className="row-actions">
                                       {already ? null : (
                                         <button
                                           className="btn sm primary"
                                           disabled={!!ops.busy || !vpReady}
-                                          title="把该版本写入当前项目的 pin 文件"
-                                          onClick={() => void doPinVersion(specFor(s.id, v, true))}
+                                          title={t("把该版本写入当前项目的 pin 文件")}
+                                          onClick={() => openPinDialog(s.id, v)}
                                         >
-                                          固定到项目
+                                          {t("固定到项目")}
                                         </button>
                                       )}
                                     </div>
@@ -908,7 +994,7 @@ export default function ProjectView({
                               })
                             ) : (
                               <div className="list-row">
-                                <span className="muted small">系统未安装该工具的版本</span>
+                                <span className="muted small">{t("系统未安装该工具的版本")}</span>
                               </div>
                             )}
                           </div>
@@ -920,21 +1006,22 @@ export default function ProjectView({
 
                 <div className="version-foot">
                   <span>
-                    {installed ? (
-                      <>
-                        系统已安装{" "}
-                        {(installed.node?.length ?? 0) +
-                          ["pnpm", "npm", "yarn", "bun"].reduce(
-                            (n, id) => n + (installed.package_managers?.[id]?.length ?? 0),
-                            0,
-                          )}{" "}
-                        个版本
-                      </>
-                    ) : (
-                      "正在读取已安装版本…"
-                    )}
+                    {installed
+                      ? t("系统已安装 {count} 个版本", {
+                          count:
+                            (installed.node?.length ?? 0) +
+                            ["pnpm", "npm", "yarn", "bun"].reduce(
+                              (n, id) => n + (installed.package_managers?.[id]?.length ?? 0),
+                              0,
+                            ),
+                        })
+                      : t("正在读取已安装版本…")}
                   </span>
-                  <span>{pinReport ? `生效固定 ${effectivePins.length} 项` : "正在读取固定…"}</span>
+                  <span>
+                    {pinReport
+                      ? t("生效固定 {count} 项", { count: effectivePins.length })
+                      : t("正在读取固定…")}
+                  </span>
                 </div>
               </section>
             </div>
@@ -942,24 +1029,24 @@ export default function ProjectView({
             {/* 右栏：项目现状与次要操作 */}
             <aside className="split-col split-side">
               <section className="panel">
-                <div className="panel-head">当前项目环境</div>
+                <div className="panel-head">{t("当前项目环境")}</div>
                 <div className="detail-list">
                   <div className="detail-row">
                     <span>Node</span>
                     <b>{current?.node?.version ? displayVersion(current.node.version) : "—"}</b>
                   </div>
                   <div className="detail-row">
-                    <span>来源</span>
+                    <span>{t("来源")}</span>
                     <span className="ellipsis" title={current?.node?.source_path}>
                       {current?.node?.source ?? "—"}
                     </span>
                   </div>
                   <div className="detail-row">
-                    <span>状态</span>
-                    <span>{nodeMissing ? "版本未安装" : "已安装"}</span>
+                    <span>{t("状态")}</span>
+                    <span>{nodeMissing ? t("版本未安装") : t("已安装")}</span>
                   </div>
                   <div className="detail-row">
-                    <span>包管理器</span>
+                    <span>{t("包管理器")}</span>
                     <span className="ellipsis">
                       {current?.package_manager
                         ? `${current.package_manager.name ?? "—"} ${current.package_manager.version ?? ""}`
@@ -967,7 +1054,7 @@ export default function ProjectView({
                     </span>
                   </div>
                   <div className="detail-row">
-                    <span>项目根</span>
+                    <span>{t("项目根")}</span>
                     <code className="path-text" title={current?.node?.project_root}>
                       {current?.node?.project_root ?? "—"}
                     </code>
@@ -977,7 +1064,7 @@ export default function ProjectView({
               </section>
 
               <section className="panel">
-                <div className="panel-head">生效的版本固定</div>
+                <div className="panel-head">{t("生效的版本固定")}</div>
                 <div className="detail-list">
                   {effectivePins.length ? (
                     effectivePins.map((e) => (
@@ -986,7 +1073,7 @@ export default function ProjectView({
                         <span className="ellipsis" title={`${e.kind} @ ${e.path}`}>
                           <b>{e.value}</b>
                           <span className="muted small"> · {e.file}</span>
-                          {e.depth > 0 ? <span className="tag warn">上层目录</span> : null}
+                          {e.depth > 0 ? <span className="tag warn">{t("上层目录")}</span> : null}
                         </span>
                       </div>
                     ))
@@ -994,64 +1081,73 @@ export default function ProjectView({
                     <div className="detail-row">
                       <span>—</span>
                       <span className="muted">
-                        未发现 pin 文件，vp 会沿上层查找或使用全局默认。
+                        {t("未发现 pin 文件，vp 会沿上层查找或使用全局默认。")}
                       </span>
                     </div>
                   )}
                 </div>
                 {nodeMissing ? (
                   <div className="inline-warn danger">
-                    项目固定到 {displayVersion(current?.node?.version ?? "")}，但该版本尚未安装。
-                    请先到「系统」页安装该版本。
+                    {t("项目固定到 {version}，但该版本尚未安装。请先到「系统」页安装该版本。", {
+                      version: displayVersion(current?.node?.version ?? ""),
+                    })}
                   </div>
                 ) : null}
                 {pinReport?.conflicts.length ? (
                   <div className="inline-warn danger">
-                    固定冲突：
+                    {t("固定冲突：")}
                     {pinReport.conflicts
                       .map((c) => `${c.key} = ${c.values.join(" / ")}（${c.dir}）`)
-                      .join("；")}
+                      .join(t("；"))}
                   </div>
                 ) : null}
                 {pmMismatch ? (
                   <div className="inline-warn">
-                    系统优先模式下实际运行的 {pmName} {pinnedPm} 与固定值 {pinnedPmEntry!.value}{" "}
-                    不一致：Vite+ 1.8.0 不会强制切换系统包管理器。
+                    {t(
+                      "系统优先模式下实际运行的 {pm} {actual} 与固定值 {pinned} 不一致：Vite+ 1.8.0 不会强制切换系统包管理器。",
+                      {
+                        pm: pmName ?? "—",
+                        actual: pinnedPm ?? "—",
+                        pinned: pinnedPmEntry!.value,
+                      },
+                    )}
                   </div>
                 ) : null}
                 {pinReport?.warnings.length ? (
-                  <div className="inline-warn">{pinReport.warnings.join("；")}</div>
+                  <div className="inline-warn">
+                    {pinReport.warnings.map((warning) => t(warning)).join(t("；"))}
+                  </div>
                 ) : null}
               </section>
 
               <section className="panel">
-                <div className="panel-head">取消项目固定</div>
+                <div className="panel-head">{t("取消项目固定")}</div>
                 <div className="panel-actions">
                   <select
                     className="select"
                     style={{ width: 138 }}
                     value={unpinScope}
                     onChange={(e) => setUnpinScope(e.target.value)}
-                    title="留空 = 同时移除 Node 与包管理器固定"
+                    title={t("留空 = 同时移除 Node 与包管理器固定")}
                   >
-                    <option value="">范围：全部</option>
-                    <option value="node">范围：node</option>
-                    <option value="pm">范围：包管理器</option>
-                    <option value="pnpm">范围：pnpm</option>
-                    <option value="npm">范围：npm</option>
-                    <option value="yarn">范围：yarn</option>
-                    <option value="bun">范围：bun</option>
+                    <option value="">{t("范围：全部")}</option>
+                    <option value="node">{t("范围：node")}</option>
+                    <option value="pm">{t("范围：包管理器")}</option>
+                    <option value="pnpm">pnpm</option>
+                    <option value="npm">npm</option>
+                    <option value="yarn">yarn</option>
+                    <option value="bun">bun</option>
                   </select>
                   <select
                     className="select"
                     style={{ width: 138 }}
                     value={unpinTarget}
                     onChange={(e) => setUnpinTarget(e.target.value)}
-                    title="只移除指定来源里的固定，留空则由 Vite+ 自动判断"
+                    title={t("只移除指定来源里的固定，留空则由 Vite+ 自动判断")}
                   >
-                    {PIN_TARGETS.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        来源：{t.label}
+                    {PIN_TARGETS.map((target) => (
+                      <option key={target.id} value={target.id}>
+                        {t("来源：{source}", { source: t(target.label) })}
                       </option>
                     ))}
                   </select>
@@ -1061,17 +1157,17 @@ export default function ProjectView({
                     onClick={() => void doUnpin()}
                   >
                     <Icon name="x" size={13} />
-                    取消固定
+                    {t("取消固定")}
                   </button>
                 </div>
               </section>
 
               {vpPlusVisible && (
                 <section className="panel">
-                  <div className="panel-head">Vite+ 依赖同步</div>
+                  <div className="panel-head">{t("Vite+ 依赖同步")}</div>
                   <div className="detail-list">
                     <div className="detail-row">
-                      <span>当前 vite-plus</span>
+                      <span>{t("当前 vite-plus")}</span>
                       <b
                         title={
                           vpPlusState
@@ -1081,26 +1177,32 @@ export default function ProjectView({
                       >
                         {vpPlusState
                           ? (vpPlusState.vite_plus_value ??
-                            (vpPlusState.has_vite_plus ? "—" : "未声明"))
+                            (vpPlusState.has_vite_plus ? "—" : t("未声明")))
                           : "—"}
                       </b>
                     </div>
                     <div className="detail-row">
-                      <span>当前 core</span>
+                      <span>{t("当前 core")}</span>
                       <b>{vpPlusState?.core_version ?? "—"}</b>
                     </div>
                     <div className="detail-row">
-                      <span>最新版本</span>
-                      <b title={vpSyncTargetCore ? `配套 core ${vpSyncTargetCore}` : undefined}>
+                      <span>{t("最新版本")}</span>
+                      <b
+                        title={
+                          vpSyncTargetCore
+                            ? t("配套 core {core}", { core: vpSyncTargetCore })
+                            : undefined
+                        }
+                      >
                         {vpSyncTarget
                           ? vpSyncTargetCore
                             ? `${vpSyncTarget} · core ${vpSyncTargetCore}`
-                            : `${vpSyncTarget}（core 待获取）`
+                            : t("{version}（core 待获取）", { version: vpSyncTarget })
                           : "—"}
                       </b>
                     </div>
                     <div className="detail-row">
-                      <span>数据源</span>
+                      <span>{t("数据源")}</span>
                       <span className="ellipsis">{vpPlusVersions?.source_label ?? "—"}</span>
                     </div>
                   </div>
@@ -1109,103 +1211,124 @@ export default function ProjectView({
                       <button
                         className="btn sm primary"
                         disabled={!!ops.busy || !vpReady}
-                        title="执行官方迁移 vp migrate --no-interactive，把项目接入 vite-plus"
+                        title={t("执行官方迁移 vp migrate --no-interactive，把项目接入 vite-plus")}
                         onClick={() => void doVpMigrate()}
                       >
                         <Icon name="plus" size={13} />
-                        接入 vite-plus
+                        {t("接入 vite-plus")}
                       </button>
                     ) : vpPlusVersionState === "behind" ? (
                       <button
                         className="btn sm primary"
                         disabled={!!ops.busy || !vpReady || !vpPlusState || !vpSyncTargetCore}
-                        title={`对齐 package.json 中的 vite-plus 与 vite / overrides.vite 到本机 CLI 版本${vpSyncTarget ? `（${vpSyncTarget} · core ${vpSyncTargetCore ?? "—"}）` : ""}`}
+                        title={t(
+                          "对齐 package.json 中的 vite-plus 与 vite / overrides.vite 到本机 CLI 版本{target}",
+                          {
+                            target: vpSyncTarget
+                              ? t("（{version} · core {core}）", {
+                                  version: vpSyncTarget,
+                                  core: vpSyncTargetCore ?? "—",
+                                })
+                              : "",
+                          },
+                        )}
                         onClick={() => void doVpSync()}
                       >
                         <Icon name="refresh" size={13} />
-                        {vpSyncTarget ? `更新到 ${vpSyncTarget}` : "更新到最新"}
+                        {vpSyncTarget
+                          ? t("更新到 {version}", { version: vpSyncTarget })
+                          : t("更新到最新")}
                       </button>
                     ) : null}
                     <button
                       className="btn sm ghost"
                       disabled={!!ops.busy}
-                      title="重新获取 vite-plus 远端版本列表"
+                      title={t("重新获取 vite-plus 远端版本列表")}
                       onClick={() => setVpPlusForce(Date.now())}
                     >
                       <Icon name="refresh" size={13} />
                     </button>
                   </div>
                   {vpPlusStateError ? (
-                    <div className="inline-warn danger">Vite+ 依赖读取失败：{vpPlusStateError}</div>
+                    <div className="inline-warn danger">
+                      {t("Vite+ 依赖读取失败：{error}", { error: vpPlusStateError })}
+                    </div>
                   ) : null}
                   {vpPlusVersionsError ? (
                     <div className="inline-warn danger">
-                      vite-plus 版本列表获取失败：{vpPlusVersionsError}
-                      {vpPlusVersions ? "（以下信息来自本地缓存）" : ""}
+                      {t("vite-plus 版本列表获取失败：{error}", { error: vpPlusVersionsError })}
+                      {vpPlusVersions ? t("（以下信息来自本地缓存）") : ""}
                     </div>
                   ) : null}
                   {vpPlusNoDeps ? (
                     <div className="inline-warn">
-                      当前项目未接入 vite-plus：package.json 未声明 vite-plus，vite / overrides.vite
-                      也未使用 @voidzero-dev/vite-plus-core 别名。可点「接入
-                      vite-plus」执行官方迁移（vp migrate --no-interactive）。
+                      {t(
+                        "当前项目未接入 vite-plus：package.json 未声明 vite-plus，vite / overrides.vite 也未使用 @voidzero-dev/vite-plus-core 别名。可点「接入 vite-plus」执行官方迁移（vp migrate --no-interactive）。",
+                      )}
                     </div>
                   ) : null}
                   {vpPlusVersionState === "ahead" ? (
                     <div className="inline-warn">
-                      项目声明的 vite-plus 版本（{projectVpPlusVersion}）高于本机 CLI （v
-                      {vpSyncTarget}）。请先把「系统」页的 Vite+
-                      升级到不低于项目声明的版本再做同步；这里不把项目降级回旧版本。
+                      {t(
+                        "项目声明的 vite-plus 版本（{project}）高于本机 CLI（v{local}）。请先把「系统」页的 Vite+ 升级到不低于项目声明的版本再做同步；这里不把项目降级回旧版本。",
+                        {
+                          project: projectVpPlusVersion ?? "—",
+                          local: vpSyncTarget ?? "—",
+                        },
+                      )}
                     </div>
                   ) : null}
                   <div className="hint">
-                    独立于运行时版本管理：只更新 package.json 中的 vite-plus 与 vite /
-                    overrides.vite，其它依赖不动；写入前自动备份，完成后需点「安装项目依赖」生效。
+                    {t(
+                      "独立于运行时版本管理：只更新 package.json 中的 vite-plus 与 vite / overrides.vite，其它依赖不动；写入前自动备份，完成后需点「安装项目依赖」生效。",
+                    )}
                   </div>
                 </section>
               )}
 
               <section className="panel">
-                <div className="panel-head">安装到当前项目</div>
+                <div className="panel-head">{t("安装到当前项目")}</div>
                 <div className="panel-actions">
                   <button
                     className="btn sm"
                     disabled={!!ops.busy || !vpReady}
                     onClick={() => void doInstallProjectEnv()}
-                    title="vp env install：按项目的 pin / packageManager 一次性装齐 Node.js 与包管理器"
+                    title={t(
+                      "vp env install：按项目的 pin / packageManager 一次性装齐 Node.js 与包管理器",
+                    )}
                   >
                     <Icon name="download" size={13} />
-                    安装项目环境
+                    {t("安装项目环境")}
                   </button>
                   <button
                     className="btn sm"
                     disabled={!!ops.busy || !vpReady}
                     onClick={() => void doInstallProjectDeps()}
-                    title="vp install：按 package.json 安装依赖，不改 Node / 包管理器版本"
+                    title={t("vp install：按 package.json 安装依赖，不改 Node / 包管理器版本")}
                   >
                     <Icon name="package" size={13} />
-                    安装项目依赖
+                    {t("安装项目依赖")}
                   </button>
                 </div>
                 <div className="hint">
-                  按项目固定装齐环境，或安装 package.json 依赖；新版本请先在「系统」页安装。
+                  {t("按项目固定装齐环境，或安装 package.json 依赖；新版本请先在「系统」页安装。")}
                 </div>
               </section>
 
               {projectCopies.length ? (
                 <section className="panel">
-                  <div className="panel-head">项目内 vp CLI 副本</div>
+                  <div className="panel-head">{t("项目内 vp CLI 副本")}</div>
                   <div className="detail-list">
                     {projectCopies.map((c) => (
                       <div className="detail-row" key={c.path}>
-                        <span>{c.version ? `v${c.version}` : "副本"}</span>
+                        <span>{c.version ? `v${c.version}` : t("副本")}</span>
                         <code className="path-text" title={c.path}>
                           {c.path}
                         </code>
                       </div>
                     ))}
                   </div>
-                  <div className="hint">位于项目依赖中，不属于全局 CLI。</div>
+                  <div className="hint">{t("位于项目依赖中，不属于全局 CLI。")}</div>
                 </section>
               ) : null}
             </aside>
@@ -1213,16 +1336,150 @@ export default function ProjectView({
         </>
       </div>
 
+      {pinDialog ? (
+        <div className="backdrop" role="dialog" aria-modal="true" aria-label={t("固定到项目")}>
+          <div className="modal sm">
+            <div className="modal-head">
+              <div>
+                <h3 className="modal-title">{t("固定到项目")}</h3>
+                <p className="modal-desc">
+                  {t("同时固定 Node.js 与包管理器，写入完整 Vite+ 配置。")}
+                </p>
+              </div>
+            </div>
+            <div className="modal-body">
+              <div className="field">
+                <label className="field-label" htmlFor="pin-node-version">
+                  {t("Node.js 版本")}
+                </label>
+                <select
+                  id="pin-node-version"
+                  className="select"
+                  value={pinDialog.nodeVersion}
+                  onChange={(e) =>
+                    setPinDialog((prev) => (prev ? { ...prev, nodeVersion: e.target.value } : prev))
+                  }
+                >
+                  {!installed?.node?.length ? (
+                    <option value="">{t("暂无已安装版本")}</option>
+                  ) : null}
+                  {(installed?.node ?? []).map((item) => {
+                    const version = displayVersion(item.version);
+                    return (
+                      <option key={version} value={version}>
+                        {version}
+                        {item.default ? t("（系统默认）") : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor="pin-pm-name">
+                  {t("包管理器类型")}
+                </label>
+                <select
+                  id="pin-pm-name"
+                  className="select"
+                  value={pinDialog.pmName}
+                  onChange={(e) => {
+                    const pmName = e.target.value;
+                    const preferred =
+                      current?.package_manager?.name?.toLowerCase() === pmName
+                        ? current.package_manager.version
+                        : null;
+                    setPinDialog((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            pmName,
+                            pmVersion: preferredInstalledVersion(
+                              installed?.package_managers?.[pmName],
+                              preferred,
+                            ),
+                          }
+                        : prev,
+                    );
+                  }}
+                >
+                  {SELECTORS.filter((s) => !s.isNode).map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor="pin-pm-version">
+                  {t("包管理器版本")}
+                </label>
+                <select
+                  id="pin-pm-version"
+                  className="select"
+                  value={pinDialog.pmVersion}
+                  onChange={(e) =>
+                    setPinDialog((prev) => (prev ? { ...prev, pmVersion: e.target.value } : prev))
+                  }
+                >
+                  {!installed?.package_managers?.[pinDialog.pmName]?.length ? (
+                    <option value="">{t("暂无已安装版本")}</option>
+                  ) : null}
+                  {(installed?.package_managers?.[pinDialog.pmName] ?? []).map((item) => {
+                    const version = displayVersion(item.version);
+                    return (
+                      <option key={version} value={version}>
+                        {version}
+                        {item.default ? t("（系统默认）") : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              <div className="hint">
+                {t(
+                  "将补齐 devEngines、engines.node 与顶层 packageManager，并同步已有的 volta 等版本字段。写入目标：{target}{nodeFile}",
+                  {
+                    target: t(
+                      PIN_TARGETS.find((target) => target.id === pinTarget)?.label ?? "自动",
+                    ),
+                    nodeFile:
+                      pinTarget === "node-version" || pinTarget === "nvmrc"
+                        ? t("；同时写入对应 Node 文本文件。")
+                        : t("。"),
+                  },
+                )}
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button className="btn ghost" onClick={() => setPinDialog(null)}>
+                {t("取消")}
+              </button>
+              <button
+                className="btn primary"
+                disabled={
+                  !!ops.busy || !pinDialog.nodeVersion || !pinDialog.pmName || !pinDialog.pmVersion
+                }
+                onClick={() => void doPinVersion(pinDialog)}
+              >
+                <Icon name="pin" size={13} />
+                {t("固定到项目")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {/* vp migrate 弹窗：完整流式展示官方迁移的每一步输出 */}
       {migrateOpen ? (
-        <div className="backdrop" role="dialog" aria-modal="true" aria-label="接入 vite-plus">
+        <div className="backdrop" role="dialog" aria-modal="true" aria-label={t("接入 vite-plus")}>
           <div className="modal lg vp-upgrade-modal">
             <div className="modal-head">
               <div>
-                <h3 className="modal-title">接入 vite-plus（vp migrate）</h3>
+                <h3 className="modal-title">{t("接入 vite-plus（vp migrate）")}</h3>
                 <p className="modal-desc">
-                  正在项目目录执行 <code>vp migrate --no-interactive</code>：依赖改写、配置与锁文件
-                  由 vp 官方完成，下方实时显示完整过程，可随时取消。
+                  {t(
+                    "正在项目目录执行 vp migrate --no-interactive：依赖改写、配置与锁文件由 vp 官方完成，下方实时显示完整过程，可随时取消。",
+                  )}
                 </p>
               </div>
             </div>
@@ -1242,10 +1499,10 @@ export default function ProjectView({
               ) : migrateFinished ? (
                 <div className={`vp-upgrade-result ${migrateFinished.ok ? "ok" : "warn"}`}>
                   {migrateFinished.ok
-                    ? "迁移完成，请点「安装项目依赖」使新依赖生效。"
+                    ? t("迁移完成，请点「安装项目依赖」使新依赖生效。")
                     : migrateFinished.cancelled
-                      ? "已取消迁移。"
-                      : "迁移失败，可查看下方输出定位原因。"}
+                      ? t("已取消迁移。")
+                      : t("迁移失败，可查看下方输出定位原因。")}
                 </div>
               ) : null}
               <pre
@@ -1259,8 +1516,8 @@ export default function ProjectView({
                   : migrateFinished?.text
                     ? migrateFinished.text
                     : migrateRunning
-                      ? "正在启动 vp migrate，等待输出…"
-                      : "暂无输出"}
+                      ? t("正在启动 vp migrate，等待输出…")
+                      : t("暂无输出")}
               </pre>
             </div>
             <div className="modal-foot">
@@ -1272,7 +1529,7 @@ export default function ProjectView({
                     void navigator.clipboard?.writeText(migrateLines.join("\n")).catch(() => {})
                   }
                 >
-                  复制日志
+                  {t("复制日志")}
                 </button>
               </div>
               {migrateRunning ? null : (
@@ -1284,7 +1541,7 @@ export default function ProjectView({
                     void refresh(true);
                   }}
                 >
-                  关闭
+                  {t("关闭")}
                 </button>
               )}
             </div>

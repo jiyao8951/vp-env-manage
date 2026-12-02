@@ -56,6 +56,7 @@ import type { StatusTone } from "./StatusCard";
 import ConsolePanel from "./ConsolePanel";
 import Icon from "./Icon";
 import { OperationFeedback, OperationProgress } from "./OperationFeedback";
+import { useI18n } from "../lib/i18n";
 
 interface Props {
   vpPath: string | null;
@@ -90,6 +91,15 @@ export default function SystemView({
   onRecheck,
   onRepair,
 }: Props) {
+  const { t } = useI18n();
+  const translateOpLabel = useCallback(
+    (label: string) => {
+      const dynamic = label.match(/^(安装|设为系统默认|卸载) (.+)$/);
+      return dynamic ? t(`${dynamic[1]} {spec}`, { spec: dynamic[2] }) : t(label);
+    },
+    [t],
+  );
+
   // 先用上次成功的快照渲染（避免每次进页面都等 vp 命令），再在后台核对是否有变化
   const cacheKey = vpPath ?? "";
   const [cached] = useState(() => readInstalledCache(cacheKey));
@@ -198,7 +208,11 @@ export default function SystemView({
         /* 读不到新版本号时保持 null，仍按成功处理 */
       }
       setUpgradeFinished({ ok: true, cancelled: false, text: summarizeOp(out) || out, newVersion });
-      notify("success", "Vite+ 已更新", newVersion ? `已升级到 v${newVersion}` : undefined);
+      notify(
+        "success",
+        t("Vite+ 已更新"),
+        newVersion ? t("已升级到 v{version}", { version: newVersion }) : undefined,
+      );
       // 升级后清除旧的检查结果，关闭弹窗重新检测时按新版本再查一次
       setUpgradeCheck(null);
       updateCheckedFor.current = "";
@@ -206,7 +220,7 @@ export default function SystemView({
       const text = errText(e);
       const cancelled = text.includes("取消");
       setUpgradeFinished({ ok: false, cancelled, text, newVersion: null });
-      if (!cancelled) notify("error", "Vite+ 更新失败", text);
+      if (!cancelled) notify("error", t("Vite+ 更新失败"), text);
     } finally {
       setUpgradeRunning(false);
       setUpgradeStartedAt(null);
@@ -399,7 +413,32 @@ export default function SystemView({
     [vpPath, remoteKey, remoteSelector, ltsOnly, allRemote, remoteForKey],
   );
 
-  const ops = useVpOps(notify, () => refresh(true));
+  const opNotify = useCallback<Notify>(
+    (kind, title, text) => {
+      let localizedTitle = t(title);
+      if (title.endsWith(" 完成")) {
+        localizedTitle = t("{label} 完成", {
+          label: translateOpLabel(title.slice(0, -3)),
+        });
+      } else if (title.endsWith(" 失败")) {
+        localizedTitle = t("{label} 失败", {
+          label: translateOpLabel(title.slice(0, -3)),
+        });
+      }
+
+      const retryHint =
+        "可点击「重试」，或刷新后重新核对；若为安装中断，建议检查 vp env list，必要时执行 vp env clean。";
+      const retrySuffix = `\n\n${retryHint}`;
+      const localizedText = text?.endsWith(retrySuffix)
+        ? `${text.slice(0, -retrySuffix.length)}\n\n${t(retryHint)}`
+        : text
+          ? t(text)
+          : undefined;
+      notify(kind, localizedTitle, localizedText);
+    },
+    [notify, t, translateOpLabel],
+  );
+  const ops = useVpOps(opNotify, () => refresh(true));
 
   useEffect(() => {
     if (ensureOk) void refresh(false);
@@ -430,7 +469,7 @@ export default function SystemView({
   const doInstall = async (spec: string): Promise<boolean> => {
     ops.setLastInstallSpec(spec);
     const ok = await ops.runOp(
-      `安装 ${spec}`,
+      t("安装 {spec}", { spec }),
       () => vpEnvInstall(spec, vpPath, null, remoteSource?.id),
       summarizeOp,
     );
@@ -444,10 +483,16 @@ export default function SystemView({
       if ((list.node ?? []).some((i) => i.default)) return true;
       const v = spec.startsWith("node@") ? spec.slice(5) : spec;
       const yes = await confirm(
-        `当前尚未设置系统默认 Node 版本。\n\n是否将 ${v} 设为系统默认（vp env default）？所有未固定的目录都会使用它。`,
-        "设置系统默认 Node 版本",
+        t(
+          "当前尚未设置系统默认 Node 版本。\n\n是否将 {version} 设为系统默认（vp env default）？所有未固定的目录都会使用它。",
+          { version: v },
+        ),
+        t("设置系统默认 Node 版本"),
       );
-      if (yes) await ops.runOp(`设为系统默认 ${v}`, () => vpEnvDefault(v, false, vpPath));
+      if (yes)
+        await ops.runOp(t("设为系统默认 {spec}", { spec: v }), () =>
+          vpEnvDefault(v, false, vpPath),
+        );
     } catch {
       /* 默认版本检测失败不影响安装结果 */
     }
@@ -456,54 +501,65 @@ export default function SystemView({
 
   const doUninstall = async (spec: string) => {
     const ok = await confirm(
-      `确定卸载 ${spec} 吗？该版本会被删除，依赖它的项目需要重新固定。`,
-      "卸载版本",
+      t("确定卸载 {spec} 吗？该版本会被删除，依赖它的项目需要重新固定。", { spec }),
+      t("卸载版本"),
     );
     if (!ok) return;
-    await ops.runOp(`卸载 ${spec}`, () => vpEnvUninstall(spec, vpPath));
+    await ops.runOp(t("卸载 {spec}", { spec }), () => vpEnvUninstall(spec, vpPath));
     void loadRemote(true);
   };
 
   const doSetDefault = (spec: string) =>
-    ops.runOp(`设为系统默认 ${spec}`, () => vpEnvDefault(spec, false, vpPath));
+    ops.runOp(t("设为系统默认 {spec}", { spec }), () => vpEnvDefault(spec, false, vpPath));
 
   const doUnsetDefault = async () => {
-    const ok = await confirm("将清除系统默认版本设置，之后由 Vite+ 自行解析。", "清除系统默认版本");
-    if (ok) await ops.runOp("清除系统默认版本", () => vpEnvDefault(null, true, vpPath));
+    const ok = await confirm(
+      t("将清除系统默认版本设置，之后由 Vite+ 自行解析。"),
+      t("清除系统默认版本"),
+    );
+    if (ok) await ops.runOp(t("清除系统默认版本"), () => vpEnvDefault(null, true, vpPath));
   };
 
   const doClean = async () => {
     const ok = await confirm(
-      "将删除未被项目使用的托管运行时与包管理器缓存。当前使用中与配置为默认的版本会保留，确定继续吗？",
-      "清理未使用的安装",
+      t(
+        "将删除未被项目使用的托管运行时与包管理器缓存。当前使用中与配置为默认的版本会保留，确定继续吗？",
+      ),
+      t("清理未使用的安装"),
     );
     if (ok) {
-      const done = await ops.runOp("清理未使用的安装", () => vpEnvClean(null, vpPath));
+      const done = await ops.runOp(t("清理未使用的安装"), () => vpEnvClean(null, vpPath));
       // 清理会删掉未使用的版本，远端列表的「已安装」标记需要一起刷新
       if (done && remote) void loadRemote(true);
     }
   };
 
   const doRefreshShims = async () => {
-    const done = await ops.runOp("刷新 shims", () => vpEnvSetup(true, false), summarizeOp);
-    if (done) notify("info", "shims 已刷新", "需新开终端或重启应用，让新的 PATH 生效。");
+    const done = await ops.runOp(t("刷新 shims"), () => vpEnvSetup(true, false), summarizeOp);
+    if (done) {
+      notify("info", t("shims 已刷新"), t("需新开终端或重启应用，让新的 PATH 生效。"));
+    }
   };
 
   const doMode = async (managed: boolean) => {
     const ok = await confirm(
-      `将全局切换到${managed ? " Vite+ 托管模式" : "系统优先模式"}。\n\n这会修改 shell 配置，影响之后新开的终端。确定继续吗？`,
-      "切换托管模式",
+      t("将全局切换到{mode}。\n\n这会修改 shell 配置，影响之后新开的终端。确定继续吗？", {
+        mode: managed ? t("Vite+ 托管模式") : t("系统优先模式"),
+      }),
+      t("切换托管模式"),
     );
     if (!ok) return;
-    const done = await ops.runOp(managed ? "切换到托管模式" : "切换到系统优先", () =>
+    const done = await ops.runOp(t(managed ? "切换到托管模式" : "切换到系统优先"), () =>
       vpEnvMode(managed, null, vpPath),
     );
-    if (done) notify("info", "托管模式已切换", "需新开终端或重启应用后生效。");
+    if (done) {
+      notify("info", t("托管模式已切换"), t("需新开终端或重启应用后生效。"));
+    }
   };
 
   const cleanAndRetryInstall = async (spec: string) => {
     ops.clearError();
-    const ok = await ops.runOp("清理残留安装", () => vpEnvClean(null, vpPath));
+    const ok = await ops.runOp(t("清理残留安装"), () => vpEnvClean(null, vpPath));
     if (ok) await doInstall(spec);
   };
 
@@ -562,12 +618,14 @@ export default function SystemView({
           <Icon name="layers" size={18} />
         </span>
         <div>
-          <h2 className="page-title">系统</h2>
-          <p className="page-desc">全局环境与版本管理 · 安装 / 卸载 / 系统默认都作用于整台机器</p>
+          <h2 className="page-title">{t("系统")}</h2>
           <p className="page-desc">
-            全局 vp CLI：
+            {t("全局环境与版本管理 · 安装 / 卸载 / 系统默认都作用于整台机器")}
+          </p>
+          <p className="page-desc">
+            {t("全局 vp CLI：")}
             <code className="path-text" title={globalVpPath || undefined}>
-              {globalVpPath || "未检测到"}
+              {globalVpPath || t("未检测到")}
             </code>
           </p>
         </div>
@@ -575,15 +633,15 @@ export default function SystemView({
       <div className="page-actions">
         <span className={`status-pill ${ensureOk ? "ok" : ensureBusy ? "busy" : "warn"}`}>
           <span className="status-dot" />
-          {ensureBusy ? "检测中" : ensureOk ? "环境就绪" : "需要处理"}
+          {ensureBusy ? t("检测中") : ensureOk ? t("环境就绪") : t("需要处理")}
         </span>
         <button className="btn ghost sm" onClick={onRecheck}>
           <Icon name="refresh" size={13} />
-          重新检测
+          {t("重新检测")}
         </button>
         <button className="btn ghost sm" onClick={() => void refresh(true)} disabled={!!ops.busy}>
           <Icon name="refresh" size={13} />
-          刷新
+          {t("刷新")}
         </button>
       </div>
     </div>
@@ -596,9 +654,11 @@ export default function SystemView({
         <div className="env-health busy">
           <span className="spinner dark" />
           <div className="env-health-body">
-            <div className="env-health-title">正在检查 Vite+ 环境</div>
+            <div className="env-health-title">{t("正在检查 Vite+ 环境")}</div>
             <div className="env-health-desc">
-              {ensurePhase?.message ?? "正在检测是否已安装、版本是否满足最低要求…"}
+              {ensurePhase
+                ? t(ensurePhase.message)
+                : t("正在检测是否已安装、版本是否满足最低要求…")}
             </div>
           </div>
         </div>
@@ -612,34 +672,34 @@ export default function SystemView({
         {head}
         <OperationFeedback
           tone="warn"
-          title="需要补全 Vite+ 运行环境"
-          detail={`${ensure.error ?? "启动自检未通过。"}${ensure.log ? `\n\n${ensure.log}` : ""}`}
-          note="这是 Vite+ 缺失或版本过低时的可用性修复，只用于让本客户端能够工作。"
+          title={t("需要补全 Vite+ 运行环境")}
+          detail={`${ensure.error ?? t("启动自检未通过。")}${ensure.log ? `\n\n${ensure.log}` : ""}`}
+          note={t("这是 Vite+ 缺失或版本过低时的可用性修复，只用于让本客户端能够工作。")}
           actions={
             <button className="btn primary sm" onClick={onRepair} disabled={ensureBusy}>
-              补全运行环境
+              {t("补全运行环境")}
             </button>
           }
         />
         <div className="card" style={{ padding: 16 }}>
-          <h4 className="section-title">手动安装 / 升级</h4>
+          <h4 className="section-title">{t("手动安装 / 升级")}</h4>
           <div className="vp-install-cmd">
             <span className="vp-install-label">Windows PowerShell</span>
             <code>irm https://vite.plus/ps1 | iex</code>
           </div>
           <div className="vp-install-cmd">
-            <span className="vp-install-label">已安装但版本过低</span>
+            <span className="vp-install-label">{t("已安装但版本过低")}</span>
             <code>vp upgrade</code>
           </div>
           <div className="toolbar" style={{ marginTop: 10, marginBottom: 0 }}>
             <button className="btn" onClick={() => void openUrl("https://viteplus.dev/guide/")}>
-              打开安装指南
+              {t("打开安装指南")}
             </button>
             <button className="btn" onClick={onRecheck} disabled={ensureBusy}>
-              已完成，重新检测
+              {t("已完成，重新检测")}
             </button>
           </div>
-          <p className="hint">升级 Vite+ 请直接在命令行执行 vp upgrade。</p>
+          <p className="hint">{t("升级 Vite+ 请直接在命令行执行 vp upgrade。")}</p>
         </div>
       </div>
     );
@@ -652,22 +712,22 @@ export default function SystemView({
         <span className="v">{v}</span>
         {/* 不展示 vp env list 的 current 标记：它按进程工作目录解析（可能命中某个项目的
             pin），并不代表“整机当前”；系统页只认 default（全局默认）这一确定性标记 */}
-        {item.default ? <span className="tag ok">系统默认</span> : null}
+        {item.default ? <span className="tag ok">{t("系统默认")}</span> : null}
         <div className="row-actions">
           <button
             className="btn sm"
             disabled={!!ops.busy || item.default}
-            title="vp env default：写入全局默认，所有未固定的目录都会解析到这个版本"
+            title={t("vp env default：写入全局默认，所有未固定的目录都会解析到这个版本")}
             onClick={() => void doSetDefault(specFor(selector, v, false))}
           >
-            设为系统默认
+            {t("设为系统默认")}
           </button>
           <button
             className="btn sm danger"
             disabled={!!ops.busy}
             onClick={() => void doUninstall(specFor(selector, v, true))}
           >
-            卸载
+            {t("卸载")}
           </button>
         </div>
       </div>
@@ -682,19 +742,19 @@ export default function SystemView({
           <section className="panel system-head-panel">
             <div className="panel-head">
               <Icon name="layers" size={15} />
-              系统
+              {t("系统")}
               <span className={`status-pill ${ensureOk ? "ok" : ensureBusy ? "busy" : "warn"}`}>
                 <span className="status-dot" />
-                {ensureBusy ? "检测中" : ensureOk ? "环境就绪" : "需要处理"}
+                {ensureBusy ? t("检测中") : ensureOk ? t("环境就绪") : t("需要处理")}
               </span>
             </div>
             <code className="path-text system-cli-path" title={globalVpPath || undefined}>
-              全局 vp CLI · {globalVpPath || "未检测到"}
+              {t("全局 vp CLI · {path}", { path: globalVpPath || t("未检测到") })}
             </code>
             <div className="system-actions">
               <button className="btn ghost sm" onClick={onRecheck}>
                 <Icon name="refresh" size={13} />
-                重新检测
+                {t("重新检测")}
               </button>
               <button
                 className="btn ghost sm"
@@ -702,85 +762,87 @@ export default function SystemView({
                 disabled={!!ops.busy}
               >
                 <Icon name="refresh" size={13} />
-                刷新
+                {t("刷新")}
               </button>
             </div>
           </section>
           <section className="panel">
-            <div className="panel-head">系统信息</div>
+            <div className="panel-head">{t("系统信息")}</div>
             <div className="detail-list">
               <div className="detail-row">
                 <span>Vite+ CLI</span>
                 <span className="vp-cli-version">
-                  <b>{version ? `v${version}` : "未就绪"}</b>
+                  <b>{version ? `v${version}` : t("未就绪")}</b>
                   {updateAvailable ? (
                     <button
                       className="btn primary sm"
-                      title={
+                      title={t(
                         upgradeCheck?.latest_source === "registry"
                           ? "vp upgrade：官方检查本次不可用，最新版本取自 npm registry；升级会重新下载 / 安装组件，弹窗中可看到实时进度"
-                          : "vp upgrade：升级会重新下载 / 安装 npm、pnpm 等组件，耗时较长，弹窗中可看到实时进度"
-                      }
+                          : "vp upgrade：升级会重新下载 / 安装 npm、pnpm 等组件，耗时较长，弹窗中可看到实时进度",
+                      )}
                       onClick={() => void startUpgrade()}
                     >
-                      可更新 · v{upgradeCheck!.latest}
+                      {t("可更新 · v{version}", { version: upgradeCheck!.latest ?? "" })}
                     </button>
                   ) : resolvedIsProjectCopy && !upgradeCheck?.up_to_date ? (
-                    <span className="muted small">解析到项目内副本，请安装全局 CLI 后再升级</span>
+                    <span className="muted small">
+                      {t("解析到项目内副本，请安装全局 CLI 后再升级")}
+                    </span>
                   ) : updateCheckUnavailable ? (
                     <span className="muted small">
-                      暂时无法检查更新，可在命令行执行 vp upgrade
+                      {t("暂时无法检查更新，可在命令行执行 vp upgrade")}
                       <button className="btn ghost sm" onClick={recheckUpdate}>
-                        重试
+                        {t("重试")}
                       </button>
                     </span>
                   ) : null}
                 </span>
               </div>
               <div className="detail-row">
-                <span>托管 / Shim</span>
-                <span className="system-info-value">{shim.label}</span>
+                <span>{t("托管 / Shim")}</span>
+                <span className="system-info-value">{t(shim.label)}</span>
               </div>
               <div className="detail-row">
-                <span>全局默认 Node</span>
-                <b>{defaultNodeVersion ? displayVersion(defaultNodeVersion) : "未设置"}</b>
+                <span>{t("全局默认 Node")}</span>
+                <b>{defaultNodeVersion ? displayVersion(defaultNodeVersion) : t("未设置")}</b>
               </div>
               <div className="detail-row">
-                <span>默认包管理器</span>
-                <span className="ellipsis">{defaultPm ?? "未设置"}</span>
+                <span>{t("默认包管理器")}</span>
+                <span className="ellipsis">{defaultPm ?? t("未设置")}</span>
               </div>
             </div>
           </section>
 
           <section className="panel">
-            <div className="panel-head">全局配置一览</div>
+            <div className="panel-head">{t("全局配置一览")}</div>
             <div className="detail-list">
               <div className="detail-row">
-                <span>shim 目录</span>
+                <span>{t("shim 目录")}</span>
                 <code className="path-text" title={pathAudit?.shim_dir}>
                   {pathAudit?.shim_dir ?? "—"}
                 </code>
               </div>
               <div className="detail-row">
-                <span>PATH 首命中</span>
+                <span>{t("PATH 首命中")}</span>
                 <code className="path-text" title={nodeAudit?.hits[0]}>
-                  {nodeAudit?.hits[0] ?? "未命中"}
+                  {nodeAudit?.hits[0] ?? t("未命中")}
                 </code>
               </div>
             </div>
           </section>
 
           <section className="panel">
-            <div className="panel-head">工具解析路径</div>
+            <div className="panel-head">{t("工具解析路径")}</div>
             <div className="detail-list">
               {SELECTORS.map((s) => {
-                const t = pathAudit?.tools.find((x) => x.tool === s.id);
-                const hit = t?.hits[0] ?? t?.shim_path ?? null;
+                const tool = pathAudit?.tools.find((x) => x.tool === s.id);
+                const hit = tool?.hits[0] ?? tool?.shim_path ?? null;
                 return (
                   <div className="detail-row" key={s.id}>
                     <span>{s.label}</span>
                     <code className="path-text" title={hit ?? undefined}>
-                      {pathAudit ? (hit ?? "未命中") : "读取中…"}
+                      {pathAudit ? (hit ?? t("未命中")) : t("读取中…")}
                     </code>
                   </div>
                 );
@@ -789,35 +851,39 @@ export default function SystemView({
           </section>
 
           <section className="panel">
-            <div className="panel-head">托管与维护</div>
+            <div className="panel-head">{t("托管与维护")}</div>
             <div className="system-actions">
               <button
                 className="btn sm"
                 disabled={!!ops.busy}
                 onClick={() => void doMode(!mode.label.includes("托管"))}
               >
-                {mode.label.includes("托管") ? "关闭托管 (off)" : "开启托管 (on)"}
+                {t(mode.label.includes("托管") ? "关闭托管 (off)" : "开启托管 (on)")}
               </button>
               <button
                 className="btn sm"
                 disabled={!!ops.busy}
                 onClick={() => void doRefreshShims()}
               >
-                刷新 shims
+                {t("刷新 shims")}
               </button>
               <button className="btn sm" disabled={!!ops.busy} onClick={() => void doClean()}>
-                清理缓存
+                {t("清理缓存")}
               </button>
               <button
                 className="btn sm"
                 disabled={!!ops.busy}
                 onClick={() => void doUnsetDefault()}
               >
-                取消系统默认
+                {t("取消系统默认")}
               </button>
             </div>
             <div className="muted small">
-              当前：{mode.label} · {shim.label} · 刷新于 {clock(lastLoadedAt)}
+              {t("当前：{mode} · {shim} · 刷新于 {time}", {
+                mode: t(mode.label),
+                shim: t(shim.label),
+                time: clock(lastLoadedAt),
+              })}
             </div>
           </section>
 
@@ -827,12 +893,12 @@ export default function SystemView({
                 <Icon name="alert" size={15} />
               </span>
               <div className="alert-body">
-                <div className="alert-title">环境数据读取失败</div>
+                <div className="alert-title">{t("环境数据读取失败")}</div>
                 <div className="alert-desc">{loadError}</div>
               </div>
               <div className="alert-actions">
                 <button className="btn sm" onClick={() => void refresh(true)} disabled={!!ops.busy}>
-                  重试
+                  {t("重试")}
                 </button>
               </div>
             </div>
@@ -845,9 +911,11 @@ export default function SystemView({
               </span>
               <div className="alert-body">
                 <div className="alert-title">
-                  PATH / shim 审计发现 {pathAudit.warnings.length} 项
+                  {t("PATH / shim 审计发现 {count} 项", { count: pathAudit.warnings.length })}
                 </div>
-                <div className="alert-desc">{pathAudit.warnings.join("；")}</div>
+                <div className="alert-desc">
+                  {pathAudit.warnings.map((warning) => t(warning)).join(t("；"))}
+                </div>
               </div>
               <div className="alert-actions">
                 <button
@@ -855,7 +923,7 @@ export default function SystemView({
                   onClick={() => void doRefreshShims()}
                   disabled={!!ops.busy}
                 >
-                  刷新 shims
+                  {t("刷新 shims")}
                 </button>
               </div>
             </div>
@@ -877,20 +945,23 @@ export default function SystemView({
           {ops.opError && !ops.busy ? (
             <OperationFeedback
               tone="error"
-              title={`操作失败：${ops.opError.label}`}
+              title={t("操作失败：{label}", { label: ops.opError.label })}
               detail={ops.opError.message}
-              note={`失败分类：${ops.failureInfo?.label ?? "未知失败"}。${ops.failureInfo?.tip ?? ""}`}
+              note={t("失败分类：{label}。{tip}", {
+                label: t(ops.failureInfo?.label ?? "未知失败"),
+                tip: t(ops.failureInfo?.tip ?? ""),
+              })}
               actions={
                 <>
                   <button className="btn sm" onClick={() => void ops.retry()}>
-                    重试
+                    {t("重试")}
                   </button>
                   {ops.lastInstallSpec ? (
                     <button
                       className="btn sm"
                       onClick={() => void cleanAndRetryInstall(ops.lastInstallSpec!)}
                     >
-                      清理残留并重试
+                      {t("清理残留并重试")}
                     </button>
                   ) : null}
                 </>
@@ -902,26 +973,26 @@ export default function SystemView({
           {ops.opResult && !ops.busy ? (
             <OperationFeedback
               tone="success"
-              title={`已完成：${ops.opResult.label}`}
-              detail={ops.opResult.text || "命令执行成功（无输出）"}
+              title={t("已完成：{label}", { label: ops.opResult.label })}
+              detail={ops.opResult.text || t("命令执行成功（无输出）")}
               onClose={ops.clearResult}
             />
           ) : null}
 
           <section className="panel system-version-panel">
             <div className="panel-head">
-              版本安装与管理
-              <span className="tag plain">作用范围：整台机器</span>
+              {t("版本安装与管理")}
+              <span className="tag plain">{t("作用范围：整台机器")}</span>
             </div>
 
-            <div className="segmented" role="tablist" aria-label="版本视图">
+            <div className="segmented" role="tablist" aria-label={t("版本视图")}>
               <button
                 role="tab"
                 aria-selected={envSection === "installed"}
                 className={envSection === "installed" ? "active" : ""}
                 onClick={() => setEnvSection("installed")}
               >
-                已安装（{installedNodeCount + installedPmCount}）
+                {t("已安装（{count}）", { count: installedNodeCount + installedPmCount })}
               </button>
               <button
                 role="tab"
@@ -929,7 +1000,7 @@ export default function SystemView({
                 className={envSection === "remote" ? "active" : ""}
                 onClick={() => setEnvSection("remote")}
               >
-                可安装版本
+                {t("可安装版本")}
               </button>
             </div>
 
@@ -962,7 +1033,7 @@ export default function SystemView({
                         remoteKeyRef.current = null;
                       }}
                     />
-                    仅 LTS
+                    {t("仅 LTS")}
                   </label>
                 ) : null}
                 <label className="row" style={{ gap: 5, fontSize: 12.5 }}>
@@ -974,13 +1045,13 @@ export default function SystemView({
                       remoteKeyRef.current = null;
                     }}
                   />
-                  全部历史版本
+                  {t("全部历史版本")}
                 </label>
                 <div className="spacer" />
                 {loadingRemote ? (
                   <button className="btn ghost sm" onClick={() => void vpCancel()}>
                     <Icon name="x" size={12} />
-                    取消
+                    {t("取消")}
                   </button>
                 ) : null}
                 <button
@@ -989,7 +1060,7 @@ export default function SystemView({
                   disabled={loadingRemote}
                 >
                   <Icon name="refresh" size={12} />
-                  刷新
+                  {t("刷新")}
                 </button>
               </div>
             ) : null}
@@ -998,24 +1069,29 @@ export default function SystemView({
               <div className="load-strip" role="status" aria-live="polite">
                 <span className="spinner dark" />
                 <span>
-                  {slowRemote
-                    ? `远端响应较慢，仍在获取 ${remoteToolLabel} 版本列表…`
-                    : `正在获取 ${remoteToolLabel} 版本列表…`}
+                  {t(
+                    slowRemote
+                      ? "远端响应较慢，仍在获取 {tool} 版本列表…"
+                      : "正在获取 {tool} 版本列表…",
+                    { tool: remoteToolLabel },
+                  )}
                 </span>
                 <span className="load-strip-note">
-                  {allRemote ? "包含全部历史版本" : "仅稳定版本"}
+                  {t(allRemote ? "包含全部历史版本" : "仅稳定版本")}
                 </span>
               </div>
             ) : null}
 
             {remoteError ? (
               <div className="inline-warn danger">
-                远端版本获取失败：{remoteError}
-                {remoteCachedAt ? ` · 正在显示 ${clock(remoteCachedAt)} 的本地缓存` : ""}
+                {t("远端版本获取失败：{error}", { error: remoteError })}
+                {remoteCachedAt
+                  ? t(" · 正在显示 {time} 的本地缓存", { time: clock(remoteCachedAt) })
+                  : ""}
               </div>
             ) : null}
             {slowRemote && !remoteSwitching ? (
-              <div className="hint">远端请求较慢，仍在等待 vp env list-remote…</div>
+              <div className="hint">{t("远端请求较慢，仍在等待 vp env list-remote…")}</div>
             ) : null}
 
             <div className={`list-scroll${remoteSwitching ? " is-loading" : ""}`}>
@@ -1032,20 +1108,22 @@ export default function SystemView({
                         <div className="major-head">
                           <span className="major-title">{s.label}</span>
                           <span className="major-bar" />
-                          <span className="major-count">{items.length} 个</span>
+                          <span className="major-count">
+                            {t("{count} 个", { count: items.length })}
+                          </span>
                         </div>
                         <div className="list">
                           {items.length ? (
                             items.map((i) => renderInstalledRow(s.id, i))
                           ) : (
                             <div className="list-row">
-                              <span className="muted small">暂无安装</span>
+                              <span className="muted small">{t("暂无安装")}</span>
                               <div className="row-actions">
                                 <button
                                   className="btn ghost sm"
                                   onClick={() => setEnvSection("remote")}
                                 >
-                                  去安装
+                                  {t("去安装")}
                                 </button>
                               </div>
                             </div>
@@ -1064,7 +1142,9 @@ export default function SystemView({
                       <div className="major-head">
                         <span className="major-title">v{g.major}.x</span>
                         <span className="major-bar" />
-                        <span className="major-count">{g.items.length} 个</span>
+                        <span className="major-count">
+                          {t("{count} 个", { count: g.items.length })}
+                        </span>
                       </div>
                       <div className="list">
                         {g.items.map((i) => {
@@ -1077,8 +1157,8 @@ export default function SystemView({
                             <div className="list-row" key={`${remoteSelector}-${i.version}`}>
                               <span className="v">{displayVersion(i.version)}</span>
                               {i.lts ? <span className="tag plain">LTS {i.lts}</span> : null}
-                              {i.latest ? <span className="tag accent">最新</span> : null}
-                              {i.installed ? <span className="tag ok">已安装</span> : null}
+                              {i.latest ? <span className="tag accent">{t("最新")}</span> : null}
+                              {i.installed ? <span className="tag ok">{t("已安装")}</span> : null}
                               <div className="row-actions">
                                 {i.installed ? null : (
                                   <button
@@ -1086,7 +1166,7 @@ export default function SystemView({
                                     disabled={!!ops.busy}
                                     onClick={() => void doInstall(spec)}
                                   >
-                                    安装
+                                    {t("安装")}
                                   </button>
                                 )}
                               </div>
@@ -1097,7 +1177,9 @@ export default function SystemView({
                     </div>
                   ))}
                   {!loadingRemote && groups.length === 0 && !remoteError ? (
-                    <div className="hint">没有可显示的版本，试试勾选「全部历史版本」或刷新。</div>
+                    <div className="hint">
+                      {t("没有可显示的版本，试试勾选「全部历史版本」或刷新。")}
+                    </div>
                   ) : null}
                 </>
               )}
@@ -1106,15 +1188,20 @@ export default function SystemView({
             <div className="version-foot">
               <span>
                 {envSection === "installed"
-                  ? `已安装 ${installedNodeCount + installedPmCount} 个版本`
-                  : `当前显示 ${remoteItems.length} 个可安装版本`}
+                  ? t("已安装 {count} 个版本", { count: installedNodeCount + installedPmCount })
+                  : t("当前显示 {count} 个可安装版本", { count: remoteItems.length })}
               </span>
               <span>
                 {envSection === "installed"
-                  ? `刷新于 ${clock(lastLoadedAt)}`
+                  ? t("刷新于 {time}", { time: clock(lastLoadedAt) })
                   : remoteCachedAt
-                    ? `数据时间 ${clock(remoteCachedAt)}${remoteSource ? ` · 来源：${remoteSource.label}` : ""}`
-                    : "来源：vp env list-remote（多源竞速）"}
+                    ? t("数据时间 {time}{source}", {
+                        time: clock(remoteCachedAt),
+                        source: remoteSource
+                          ? t(" · 来源：{source}", { source: t(remoteSource.label) })
+                          : "",
+                      })
+                    : t("来源：vp env list-remote（多源竞速）")}
               </span>
             </div>
           </section>
@@ -1130,14 +1217,15 @@ export default function SystemView({
 
       {/* Vite+ 升级弹窗：全程流式展示 vp upgrade 输出，避免无反馈的长时间等待 */}
       {upgraderOpen ? (
-        <div className="backdrop" role="dialog" aria-modal="true" aria-label="更新 Vite+">
+        <div className="backdrop" role="dialog" aria-modal="true" aria-label={t("更新 Vite+")}>
           <div className="modal lg vp-upgrade-modal">
             <div className="modal-head">
               <div>
-                <h3 className="modal-title">更新 Vite+</h3>
+                <h3 className="modal-title">{t("更新 Vite+")}</h3>
                 <p className="modal-desc">
-                  正在执行 <code>vp upgrade</code>：会重新下载 / 安装 Node、npm、pnpm 等组件，
-                  视网络情况可能持续几分钟到十几分钟，可随时取消。
+                  {t(
+                    "正在执行 vp upgrade：会重新下载 / 安装 Node、npm、pnpm 等组件，视网络情况可能持续几分钟到十几分钟，可随时取消。",
+                  )}
                 </p>
               </div>
             </div>
@@ -1157,10 +1245,14 @@ export default function SystemView({
               ) : upgradeFinished ? (
                 <div className={`vp-upgrade-result ${upgradeFinished.ok ? "ok" : "warn"}`}>
                   {upgradeFinished.ok
-                    ? `更新完成${upgradeFinished.newVersion ? `，当前版本 v${upgradeFinished.newVersion}` : ""}。`
+                    ? t("更新完成{version}。", {
+                        version: upgradeFinished.newVersion
+                          ? t("，当前版本 v{version}", { version: upgradeFinished.newVersion })
+                          : "",
+                      })
                     : upgradeFinished.cancelled
-                      ? "已取消更新。"
-                      : "更新失败，可查看下方输出定位原因。"}
+                      ? t("已取消更新。")
+                      : t("更新失败，可查看下方输出定位原因。")}
                 </div>
               ) : null}
               <pre
@@ -1172,8 +1264,8 @@ export default function SystemView({
                 {upgradeLines.length
                   ? upgradeLines.join("\n")
                   : upgradeRunning
-                    ? "正在连接 registry，等待 vp upgrade 输出…"
-                    : "暂无输出"}
+                    ? t("正在连接 registry，等待 vp upgrade 输出…")
+                    : t("暂无输出")}
               </pre>
             </div>
             <div className="modal-foot">
@@ -1185,16 +1277,16 @@ export default function SystemView({
                     void navigator.clipboard?.writeText(upgradeLines.join("\n")).catch(() => {})
                   }
                 >
-                  复制日志
+                  {t("复制日志")}
                 </button>
               </div>
               {upgradeRunning ? null : upgradeFinished?.ok ? (
                 <button className="btn primary" onClick={() => closeUpgrader(true)}>
-                  重新检测并关闭
+                  {t("重新检测并关闭")}
                 </button>
               ) : (
                 <button className="btn" onClick={() => closeUpgrader(false)}>
-                  关闭
+                  {t("关闭")}
                 </button>
               )}
             </div>

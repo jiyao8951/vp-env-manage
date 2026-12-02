@@ -1,6 +1,6 @@
 {
   "name": "envmanager",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "private": true,
   "description": "EnvManager - 桌面端 Vite+ 环境管理器",
   "type": "module",
@@ -14,6 +14,8 @@
     "tauri:dev": "bun scripts/dev.ts",
     "tauri:build": "bun scripts/package.ts",
     "package": "bun scripts/package.ts",
+    "release": "bun scripts/release.ts",
+    "release:gitee": "bun scripts/gitee-release.ts",
     "prepare": "vp config"
   },
   "dependencies": {
@@ -34,5 +36,6 @@
   },
   "overrides": {
     "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001"
-  }
+  },
+  "build": 3
 }

@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App";
 import { applyTheme, readThemeMode } from "./lib/theme";
+import { I18nProvider } from "./lib/i18n";
 import "./styles.css";
 
 // 在 React 挂载前先落主题，避免深色模式下启动时闪一下浅色
@@ -13,7 +14,9 @@ if (!el) throw new Error("#root 节点缺失");
 
 createRoot(el).render(
   <StrictMode>
-    <App />
+    <I18nProvider>
+      <App />
+    </I18nProvider>
   </StrictMode>,
 );
 

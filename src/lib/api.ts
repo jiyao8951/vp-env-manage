@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { readLanguage, translate } from "./i18n";
 
 /* ------------------------------------------------------------------ 配置 */
 
@@ -69,8 +70,10 @@ export async function pickVpBinary(): Promise<string | null> {
   const selected = await open({
     multiple: false,
     directory: false,
-    title: "选择 vp 可执行文件",
-    filters: [{ name: "可执行程序", extensions: ["exe", "cmd", "bat", "*"] }],
+    title: translate(readLanguage(), "选择 vp 可执行文件"),
+    filters: [
+      { name: translate(readLanguage(), "可执行程序"), extensions: ["exe", "cmd", "bat", "*"] },
+    ],
   });
   return typeof selected === "string" ? selected : null;
 }
@@ -80,7 +83,7 @@ export async function pickProjectDir(startDir?: string | null): Promise<string |
   const selected = await open({
     multiple: false,
     directory: true,
-    title: "选择项目目录",
+    title: translate(readLanguage(), "选择项目目录"),
     defaultPath: startDir ?? undefined,
   });
   return typeof selected === "string" ? selected : null;

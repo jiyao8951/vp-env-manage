@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { APP_VERSION } from "./lib/appMeta";
+import { APP_BUILD, APP_VERSION } from "./lib/appMeta";
+import { checkUpdate, type UpdateCheck, type UpdateState } from "./lib/update";
 import TitleBar from "./components/TitleBar";
 import SystemView from "./components/SystemView";
 import ProjectView from "./components/ProjectView";
@@ -10,6 +11,7 @@ import ConfigRecovery from "./components/ConfigRecovery";
 import Toasts, { type Toast, type ToastKind } from "./components/Toasts";
 import Icon, { type IconName } from "./components/Icon";
 import { applyTheme, readThemeMode, saveThemeMode, type ThemeMode } from "./lib/theme";
+import { useI18n } from "./lib/i18n";
 import {
   configBackupInfo,
   configDir,
@@ -17,6 +19,7 @@ import {
   errText,
   launchTarget,
   loadConfig,
+  openUrl,
   restoreConfigBackup,
   saveConfig,
   setAlwaysOnTop,
@@ -64,6 +67,7 @@ function ScreenSizeNotice({
   height: number;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   return (
     <div
       className="screen-warn"
@@ -76,26 +80,22 @@ function ScreenSizeNotice({
           <Icon name="alert" size={20} />
         </span>
         <h2 className="screen-warn-title" id="screen-warn-title">
-          屏幕可用区域不足
+          {t("屏幕可用区域不足")}
         </h2>
         <p className="screen-warn-text">
-          界面按{" "}
-          <b>
-            {DESIGN_SIZE.w} × {DESIGN_SIZE.h}
-          </b>{" "}
-          设计，当前可用区域为{" "}
-          <b>
-            {width} × {height}
-          </b>{" "}
-          （逻辑像素）。
+          {t("界面按 {design} 设计，当前可用区域为 {current}（逻辑像素）。", {
+            design: `${DESIGN_SIZE.w} × ${DESIGN_SIZE.h}`,
+            current: `${width} × ${height}`,
+          })}
         </p>
         <p className="screen-warn-text">
-          建议使用 <b>1920 × 1080</b> 及以上分辨率，系统缩放保持 <b>100%</b>； 分辨率更高时（如 2560
-          × 1440）缩放最高可到 <b>125%</b>。
+          {t(
+            "建议使用 1920 × 1080 及以上分辨率，系统缩放保持 100%；分辨率更高时（如 2560 × 1440）缩放最高可到 125%。",
+          )}
         </p>
-        <p className="screen-warn-note">继续使用时部分内容需要滚动，布局可能不够完整。</p>
+        <p className="screen-warn-note">{t("继续使用时部分内容需要滚动，布局可能不够完整。")}</p>
         <button className="btn primary" onClick={onClose} autoFocus>
-          仍要继续使用
+          {t("仍要继续使用")}
         </button>
       </div>
     </div>
@@ -107,6 +107,7 @@ function NavIcon({ item }: { item: NavItem }) {
 }
 
 export default function App() {
+  const { t } = useI18n();
   const [config, setConfig] = useState<Config | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const [backupPath, setBackupPath] = useState<string | null>(null);
@@ -164,15 +165,18 @@ export default function App() {
 
   const sizeTooSmall = viewport.w < MIN_VIEW.w || viewport.h < MIN_VIEW.h;
 
-  const notify = useCallback((kind: ToastKind, title: string, text?: string) => {
-    const id = uid();
-    setToasts((prev) => [...prev, { id, kind, title, text }]);
-    const t = window.setTimeout(
-      () => setToasts((prev) => prev.filter((x) => x.id !== id)),
-      kind === "error" ? 8000 : 2400,
-    );
-    timers.current.push(t);
-  }, []);
+  const notify = useCallback(
+    (kind: ToastKind, title: string, text?: string) => {
+      const id = uid();
+      setToasts((prev) => [...prev, { id, kind, title: t(title), text: text ? t(text) : text }]);
+      const timer = window.setTimeout(
+        () => setToasts((prev) => prev.filter((x) => x.id !== id)),
+        kind === "error" ? 8000 : 2400,
+      );
+      timers.current.push(timer);
+    },
+    [t],
+  );
 
   // Vite+ 版本适配事件：安装 / 升级可能持续几分钟，分步反馈当前进度
   useEffect(() => {
@@ -207,12 +211,15 @@ export default function App() {
         if (!r.ok || !r.compliant) {
           notify("error", "Vite+ 环境自检失败", r.error ?? "请到设置页查看可执行文件信息");
         } else if (r.installed) {
-          notify("success", "已安装 Vite+", `v${r.version ?? ""} 已就绪`);
+          notify("success", "已安装 Vite+", t("v{version} 已就绪", { version: r.version ?? "" }));
         } else if (r.upgraded) {
           notify(
             "success",
             "已升级 Vite+",
-            `${r.previous_version ? `v${r.previous_version}` : "旧版本"} → v${r.version ?? ""}`,
+            t("{previous} → v{version}", {
+              previous: r.previous_version ? `v${r.previous_version}` : t("旧版本"),
+              version: r.version ?? "",
+            }),
           );
         }
       } catch (e) {
@@ -227,7 +234,7 @@ export default function App() {
         }
       }
     },
-    [config?.vpPath, notify],
+    [config?.vpPath, notify, t],
   );
 
   /** 读取配置；失败时不回退到空配置，避免后续保存把用户数据覆盖掉。 */
@@ -283,6 +290,72 @@ export default function App() {
     startupChecked.current = true;
     void runVpEnsure(false);
   }, [config, runVpEnsure]);
+
+  // ---- 自身更新检测 ----------------------------------------------------
+  // 只查「远端有没有更新的构建」，不下载不安装：命中后由标题栏提示跳转 Gitee 发行版页。
+  // 启动后延迟请求（让首屏和 Vite+ 自检先跑完），失败静默——离线用户不该看到报错。
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const updateSeq = useRef(0);
+
+  const runUpdateCheck = useCallback(
+    async (manual: boolean) => {
+      const runId = ++updateSeq.current;
+      setUpdateChecking(true);
+      try {
+        const result = await checkUpdate();
+        if (runId !== updateSeq.current) return;
+        setUpdateCheck(result);
+        setUpdateError(null);
+        if (manual) {
+          if (result.hasUpdate) {
+            notify(
+              "info",
+              t("发现新版本 v{version}", { version: result.latest.version }),
+              "点击标题栏右侧的升级提示可前往下载",
+            );
+          } else if (result.withdrawn) {
+            notify(
+              "info",
+              t("v{version} 已被撤回", { version: result.latest.version }),
+              "清单里还有这个版本，但发行版页已不存在，暂不提示升级",
+            );
+          } else {
+            notify("success", "已是最新版本", `v${APP_VERSION} (build ${APP_BUILD})`);
+          }
+        }
+      } catch (e) {
+        if (runId !== updateSeq.current) return;
+        const msg = errText(e);
+        setUpdateError(msg);
+        if (manual) notify("error", "检查更新失败", msg);
+      } finally {
+        if (runId === updateSeq.current) setUpdateChecking(false);
+      }
+    },
+    [notify, t],
+  );
+
+  useEffect(() => {
+    const t = window.setTimeout(() => void runUpdateCheck(false), 1500);
+    timers.current.push(t);
+    return () => window.clearTimeout(t);
+  }, [runUpdateCheck]);
+
+  const openUpdatePage = useCallback(() => {
+    const url = updateCheck?.latest.url;
+    if (!url) return;
+    void openUrl(url).catch((e) => notify("error", "打开发行版页失败", errText(e)));
+  }, [updateCheck, notify]);
+
+  const updateState: UpdateState = {
+    check: updateCheck,
+    checking: updateChecking,
+    error: updateError,
+    run: () => void runUpdateCheck(true),
+    open: openUpdatePage,
+  };
 
   // ---- 配置保存：立即更新界面，400ms 防抖后原子落盘；同一时刻只允许一个写入，
   // 写入期间的新改动会在本次结束后自动接续，避免旧快照覆盖新快照。
@@ -424,7 +497,7 @@ export default function App() {
         <TitleBar />
         <div className="center-loading">
           <span className="spinner dark" />
-          正在加载配置…
+          {t("正在加载配置…")}
         </div>
       </div>
     );
@@ -433,12 +506,14 @@ export default function App() {
   return (
     <div className="shell">
       <TitleBar
-        subtitle={SUBTITLES[view]}
+        subtitle={t(SUBTITLES[view])}
         alwaysOnTop={config.alwaysOnTop}
         onToggleAlwaysOnTop={toggleAlwaysOnTop}
+        update={updateCheck?.hasUpdate ? updateCheck.latest : null}
+        onOpenUpdate={openUpdatePage}
       />
       <div className="workspace">
-        <nav className="rail" aria-label="主导航">
+        <nav className="rail" aria-label={t("主导航")}>
           {railThumb !== null ? (
             <span className="rail-thumb" style={{ top: railThumb }} aria-hidden="true" />
           ) : null}
@@ -450,13 +525,13 @@ export default function App() {
               }}
               className={`rail-item ${view === item.id ? "active" : ""}`}
               onClick={() => switchView(item.id)}
-              title={item.label}
+              title={t(item.label)}
               aria-current={view === item.id ? "page" : undefined}
             >
               <span className="rail-icon">
                 <NavIcon item={item} />
               </span>
-              <span className="rail-label">{item.short}</span>
+              <span className="rail-label">{t(item.short)}</span>
             </button>
           ))}
           <div className="rail-foot">v{APP_VERSION}</div>
@@ -479,6 +554,7 @@ export default function App() {
               onRecheck={() => void runVpEnsure(false)}
               theme={theme}
               onThemeChange={changeTheme}
+              update={updateState}
             />
           ) : view === "system" ? (
             <SystemView

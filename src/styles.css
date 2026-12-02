@@ -177,6 +177,12 @@ select {
     color 0.12s ease;
 }
 
+.tb-btn.tb-language {
+  font-size: var(--fs-xs);
+  font-weight: 650;
+  cursor: pointer;
+}
+
 .tb-btn:hover {
   background: var(--surface-3);
   color: var(--text);
@@ -196,6 +202,51 @@ select {
 .tb-btn.close:hover {
   background: var(--danger);
   color: #fff;
+}
+
+/* 「有新版本」提示：常驻标题栏右侧，点击打开发行版页 */
+.tb-update {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  margin-right: 8px;
+  padding: 0 9px;
+  border: 1px solid var(--accent-border);
+  border-radius: 11px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease;
+  animation: tb-update-in 0.28s ease-out;
+}
+
+.tb-update:hover {
+  border-color: var(--accent);
+  color: var(--accent-hover);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.tb-update:active {
+  transform: translateY(1px);
+}
+
+@keyframes tb-update-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 /* -------------------------------------------------------------- 布局 */
@@ -2064,8 +2115,9 @@ input[type="checkbox"]:disabled {
 
 .about-name {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px;
+  gap: 4px 8px;
   font-family: var(--font-display);
   font-size: var(--fs-lg);
   font-weight: 650;
@@ -2085,6 +2137,55 @@ input[type="checkbox"]:disabled {
   margin-top: 2px;
   font-size: var(--fs-xs);
   color: var(--muted);
+}
+
+/* 内部版本号：与 semver 并列展示，弱化到和 about-version 同层级 */
+.about-build {
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: var(--surface-3);
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+}
+
+/* 更新状态行：文字靠左，操作按钮靠右 */
+.about-update {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.about-update-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.about-update-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.about-update-title.new {
+  color: var(--accent);
+}
+
+.about-update-desc {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  line-height: 1.5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* --------------------------------------------------------------- 弹窗 */
@@ -4485,11 +4586,8 @@ details.panel[open] > summary.panel-head {
 }
 
 .settings-grid .settings-about {
-  grid-column: 1 / -1;
-  flex-direction: row;
-  align-items: center;
-  gap: 16px;
-  padding: 12px 16px;
+  flex-direction: column;
+  align-items: stretch;
 }
 
 .settings-about .section-head,
@@ -4498,9 +4596,14 @@ details.panel[open] > summary.panel-head {
   margin: 0;
 }
 
+.settings-about .about-update {
+  flex: 0 0 auto;
+  width: 100%;
+  margin: 0;
+}
+
 .settings-about .hint {
-  flex: 1 1 260px;
-  margin-left: auto;
+  flex: 0 0 auto;
 }
 
 .settings-grid .settings-card .switch-row {

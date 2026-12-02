@@ -1,6 +1,8 @@
 import { useRef } from "react";
 import { getCurrentWindow, LogicalPosition } from "@tauri-apps/api/window";
 import LogoMark from "./Logo";
+import type { UpdateManifest } from "../lib/update";
+import { useI18n } from "../lib/i18n";
 
 const win = getCurrentWindow();
 
@@ -17,9 +19,20 @@ interface Props {
   /** 窗口是否置顶 */
   alwaysOnTop?: boolean;
   onToggleAlwaysOnTop?: () => void;
+  /** 远端检测到的新版本；null 表示已是最新或尚未检查 */
+  update?: UpdateManifest | null;
+  /** 点击升级提示（打开发行版页） */
+  onOpenUpdate?: () => void;
 }
 
-export default function TitleBar({ subtitle, alwaysOnTop, onToggleAlwaysOnTop }: Props) {
+export default function TitleBar({
+  subtitle,
+  alwaysOnTop,
+  onToggleAlwaysOnTop,
+  update,
+  onOpenUpdate,
+}: Props) {
+  const { language, setLanguage, t } = useI18n();
   /* 自定义拖拽：不用 data-tauri-drag-region，避免拖到屏幕边缘时触发
      Windows Aero Snap 贴边分屏/最大化（窗口固定尺寸，分屏没有意义） */
   const drag = useRef<{ dx: number; dy: number; ready: boolean; raf: number } | null>(null);
@@ -97,11 +110,37 @@ export default function TitleBar({ subtitle, alwaysOnTop, onToggleAlwaysOnTop }:
       </div>
 
       <div className="tb-actions">
+        {update ? (
+          <button
+            className="tb-update"
+            title={[
+              t("新版本 v{version}{build} 可用", {
+                version: update.version,
+                build: update.build ? ` (build ${update.build})` : "",
+              }),
+              update.notes,
+            ]
+              .filter(Boolean)
+              .join("\n\n")}
+            onClick={onOpenUpdate}
+          >
+            <Icon d="M5 1.6 V7.2 M3 5.2 L5 7.2 L7 5.2 M2 8.9 H8" size={11} />
+            <span>{t("v{version} 可升级", { version: update.version })}</span>
+          </button>
+        ) : null}
+        <button
+          className="tb-btn tb-language"
+          title={language === "zh" ? "Switch to English" : "切换为中文"}
+          aria-label={language === "zh" ? "Switch to English" : "切换为中文"}
+          onClick={() => setLanguage(language === "zh" ? "en" : "zh")}
+        >
+          {language === "zh" ? "EN" : "中"}
+        </button>
         {onToggleAlwaysOnTop ? (
           <button
             className={`tb-btn ${alwaysOnTop ? "on" : ""}`}
-            title={alwaysOnTop ? "取消置顶" : "窗口置顶"}
-            aria-label={alwaysOnTop ? "取消置顶" : "窗口置顶"}
+            title={alwaysOnTop ? t("取消置顶") : t("窗口置顶")}
+            aria-label={alwaysOnTop ? t("取消置顶") : t("窗口置顶")}
             aria-pressed={!!alwaysOnTop}
             onClick={onToggleAlwaysOnTop}
           >
@@ -110,17 +149,17 @@ export default function TitleBar({ subtitle, alwaysOnTop, onToggleAlwaysOnTop }:
         ) : null}
         <button
           className="tb-btn"
-          title="最小化"
+          title={t("最小化")}
           onClick={() => void win.minimize()}
-          aria-label="最小化"
+          aria-label={t("最小化")}
         >
           <Icon d="M0.8 5 H9.2" size={12} />
         </button>
         <button
           className="tb-btn close"
-          title="退出 EnvManager"
+          title={t("退出 EnvManager")}
           onClick={() => void win.close()}
-          aria-label="退出 EnvManager"
+          aria-label={t("退出 EnvManager")}
         >
           <Icon d="M0.9 0.9 L9.1 9.1 M9.1 0.9 L0.9 9.1" size={12} />
         </button>

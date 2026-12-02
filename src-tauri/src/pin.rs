@@ -558,6 +558,16 @@ pub fn workspace_manifest(cwd: &Path) -> PathBuf {
     cwd.join("package.json")
 }
 
+/// vp 固定包管理器前必须已有 manifest；返回路径与是否由本次操作创建。
+pub fn ensure_manifest(cwd: &Path) -> Result<(PathBuf, bool), String> {
+    let path = workspace_manifest(cwd);
+    if path.is_file() {
+        return Ok((path, false));
+    }
+    atomic_write(&path, "{}\n")?;
+    Ok((path, true))
+}
+
 fn node_target_path(cwd: &Path, target: &str) -> PathBuf {
     match target {
         "nvmrc" => cwd.join(".nvmrc"),
@@ -569,11 +579,109 @@ fn read_optional(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
+fn preview_pin(
+    cwd: &Path,
+    specs: &[(String, String)],
+    target: &str,
+) -> Result<Vec<PinChange>, String> {
+    let node = specs.iter().find(|(name, _)| name == "node");
+    let explicit_text = matches!(target, "nvmrc" | "node-version");
+    if explicit_text && node.is_none() {
+        return Err("文本目标需要同时固定 Node 版本。".to_string());
+    }
+    let automatic_text = if target.is_empty() && node.is_some() {
+        if cwd.join(".node-version").is_file() {
+            Some("node-version")
+        } else if cwd.join(".nvmrc").is_file() {
+            Some("nvmrc")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let text_target = if explicit_text {
+        Some(target)
+    } else {
+        automatic_text
+    };
+
+    let mut changes = Vec::new();
+    if let (Some(text_target), Some((_, version))) = (text_target, node) {
+        let path = node_target_path(cwd, text_target);
+        let before = read_optional(&path).and_then(|text| first_value(&text));
+        let action = if before.is_none() {
+            "create"
+        } else if before.as_deref() == Some(version.as_str()) {
+            "unchanged"
+        } else {
+            "update"
+        };
+        changes.push(PinChange {
+            path: norm(&path),
+            file: path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(".node-version")
+                .to_string(),
+            kind: text_target.to_string(),
+            key: "node".to_string(),
+            action: action.to_string(),
+            before,
+            after: Some(version.clone()),
+            predicted: true,
+        });
+    }
+
+    let path = workspace_manifest(cwd);
+    let existed = path.is_file();
+    let original = if existed {
+        Some(fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {e}", norm(&path)))?)
+    } else {
+        None
+    };
+    let mut json = match original.as_deref() {
+        Some(text) => serde_json::from_str::<serde_json::Value>(text)
+            .map_err(|e| format!("{} 解析失败: {e}", norm(&path)))?,
+        None => serde_json::json!({}),
+    };
+    if !json.is_object() {
+        return Err(format!("{} 不是 JSON 对象，无法预览。", norm(&path)));
+    }
+    let mut notes = Vec::new();
+    let parts = apply_field_sync(&mut json, specs, &mut notes);
+    if !parts.is_empty() {
+        changes.push(PinChange {
+            path: norm(&path),
+            file: "package.json".to_string(),
+            kind: "package.json · 版本字段同步".to_string(),
+            key: "package".to_string(),
+            action: if existed { "update" } else { "create" }.to_string(),
+            before: Some(
+                parts
+                    .iter()
+                    .map(|(slot, before, _)| format!("{slot} = {before}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            after: Some(
+                parts
+                    .iter()
+                    .map(|(slot, _, after)| format!("{slot} = {after}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            predicted: true,
+        });
+    }
+    Ok(changes)
+}
+
 /// 预测 pin / unpin 会改动哪些文件与字段（不落盘）。
 /// `target` 为空时按 vp 的自动策略推断：Node 写 `.node-version`，
 /// 包管理器写 workspace 根 `package.json` 的 `packageManager`。
-/// pin 方向额外包含「版本字段同步」：package.json 中已存在的同工具版本字段
-/// （`packageManager` / `devEngines` / `engines` / `volta`）会一并更新到固定值。
+/// pin 方向额外包含「版本字段同步」：补齐 Vite+ 推荐配置，并更新已存在的
+/// `volta` 等同工具版本字段。
 pub fn preview(
     cwd: &Path,
     specs: &[String],
@@ -588,6 +696,9 @@ pub fn preview(
     if specs.is_empty() {
         return Err("请填写要固定的版本，例如 22.11.0、pnpm@10.18.0".to_string());
     }
+    if !unpin {
+        return preview_pin(cwd, &specs, target);
+    }
 
     let text_target = matches!(target, "nvmrc" | "node-version");
     let manifest_target = matches!(target, "dev-engines" | "package-manager");
@@ -599,15 +710,8 @@ pub fn preview(
     let mut changes = Vec::new();
 
     if text_target || (auto && !node_specs.is_empty()) {
-        if !pm_specs.is_empty() {
-            return Err(format!(
-                "{} 只能保存 Node 版本；包管理器版本请改用 package.json 目标。",
-                if target == "nvmrc" {
-                    ".nvmrc"
-                } else {
-                    ".node-version"
-                }
-            ));
+        if text_target && node_specs.is_empty() {
+            return Err("文本目标需要同时固定 Node 版本。".to_string());
         }
         let path = if text_target {
             node_target_path(cwd, target)
@@ -671,6 +775,8 @@ pub fn preview(
     let mut after_parts: Vec<String> = Vec::new();
     let mut touched = false;
     let mut vp_wrote_manifest = false;
+    // vp 的自动策略：已有顶层 packageManager 就更新它，否则写 devEngines 条目
+    let auto_write_dev_pm = auto && json.get("packageManager").is_none();
 
     if manifest_target
         || (auto && !pm_specs.is_empty())
@@ -707,7 +813,7 @@ pub fn preview(
                     }
                     ("engines.node", old, version.clone())
                 }
-            } else if target == "dev-engines" {
+            } else if target == "dev-engines" || auto_write_dev_pm {
                 let old = json
                     .pointer("/devEngines/packageManager/version")
                     .and_then(|v| v.as_str())
@@ -748,17 +854,6 @@ pub fn preview(
         }
     }
 
-    // 固定方向：把已存在的同工具版本字段同步到固定值（unpin 不动这些字段）
-    if !unpin && manifest_existed && !manifest_invalid && manifest_is_object {
-        let mut notes = Vec::new();
-        let parts = apply_field_sync(&mut json, &specs, &mut notes);
-        for (slot, before, after) in parts {
-            touched = true;
-            before_parts.push(format!("{slot} = {before}"));
-            after_parts.push(format!("{slot} = {after}"));
-        }
-    }
-
     if touched {
         let file = manifest_path
             .file_name()
@@ -770,7 +865,7 @@ pub fn preview(
             file,
             kind: if !vp_wrote_manifest {
                 "package.json · 版本字段同步"
-            } else if target == "dev-engines" {
+            } else if target == "dev-engines" || auto_write_dev_pm {
                 "package.json · devEngines"
             } else {
                 "package.json · packageManager / engines"
@@ -820,20 +915,24 @@ pub fn parse_npm_alias(spec: &str) -> Option<(String, String)> {
     Some((name, version))
 }
 
-/// 具体版本 → 直接替换；范围：已覆盖新版本则原样返回，否则改写其中的版本数字；
-/// 别名（lts / latest 等）或无法解析 → None
+/// 具体版本 → 直接替换；范围 → 保留操作符，把其中的版本数字改写到固定值
+/// （`>=26.13.1` + `26.14.0` → `>=26.14.0`），保证固定后没有并存的旧版本要求；
+/// 别名（lts / latest 等）或无法解析的写法 → None
 fn sync_constraint(old: &str, new_version: &str) -> Option<String> {
+    parse_exact_version(new_version)?;
     let trimmed = old.trim();
-    let version = parse_exact_version(new_version)?;
     if parse_exact_version(trimmed).is_some() {
         return Some(new_version.trim().to_string());
     }
     if looks_like_range(trimmed) {
-        return if matches!(range_covers(trimmed, &version), Some(true)) {
-            Some(trimmed.to_string())
-        } else {
-            Some(retarget_range(trimmed, new_version.trim()))
-        };
+        // 连字符区间等 retarget 处理不了的写法直接放弃，避免把范围改坏
+        let parsable = trimmed
+            .split("||")
+            .all(|branch| normalize_npm_range(branch).is_some());
+        if !parsable {
+            return None;
+        }
+        return Some(retarget_range(trimmed, new_version.trim()));
     }
     None
 }
@@ -869,8 +968,62 @@ fn retarget_token(token: &str, new_version: &str) -> String {
     }
 }
 
-/// 把 specs 的版本同步到 manifest 中「已存在且工具名匹配」的版本字段（就地修改 json）。
-/// 只更新、不新建任何字段；返回真正变化的 (字段, before, after)，未同步原因写入 notes。
+fn value_before(value: Option<&serde_json::Value>) -> String {
+    value
+        .map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string())
+        })
+        .unwrap_or_else(|| "（未设置）".to_string())
+}
+
+fn sync_dev_engine(
+    json: &mut serde_json::Value,
+    name: &str,
+    version: &str,
+    parts: &mut Vec<(String, String, String)>,
+    notes: &mut Vec<String>,
+) {
+    if json.get("devEngines").is_none() {
+        json["devEngines"] = serde_json::json!({});
+    }
+    let Some(dev) = json.get_mut("devEngines").and_then(|v| v.as_object_mut()) else {
+        notes.push("devEngines 不是对象结构，未同步。".to_string());
+        return;
+    };
+    let slot = if name == "node" {
+        "runtime"
+    } else {
+        "packageManager"
+    };
+    if dev.get(slot).is_none() {
+        dev.insert(slot.to_string(), serde_json::json!({}));
+    }
+    let Some(obj) = dev.get_mut(slot).and_then(|v| v.as_object_mut()) else {
+        notes.push(format!("devEngines.{slot} 不是对象结构，未同步。"));
+        return;
+    };
+    for (field, after) in [
+        ("name", name),
+        ("version", version.trim()),
+        ("onFail", "download"),
+    ] {
+        if obj.get(field).and_then(|v| v.as_str()) == Some(after) {
+            continue;
+        }
+        let before = value_before(obj.get(field));
+        obj.insert(field.to_string(), serde_json::json!(after));
+        parts.push((
+            format!("devEngines.{slot}.{field}"),
+            before,
+            after.to_string(),
+        ));
+    }
+}
+
+/// 把 specs 同步成 Vite+ 推荐配置：Node 写 devEngines.runtime 与 engines.node，
+/// 包管理器同时写 devEngines.packageManager 与顶层 packageManager；其它已存在字段一并更新。
 fn apply_field_sync(
     json: &mut serde_json::Value,
     specs: &[(String, String)],
@@ -878,79 +1031,43 @@ fn apply_field_sync(
 ) -> Vec<(String, String, String)> {
     let mut parts: Vec<(String, String, String)> = Vec::new();
     for (name, version) in specs {
-        let exact_version = parse_exact_version(version).is_some();
+        if parse_exact_version(version).is_none() {
+            notes.push(format!(
+                "固定值 {name}@{version} 不是具体版本，未同步 package.json 版本字段。"
+            ));
+            continue;
+        }
 
-        // packageManager："bun@1.4.5"，名称与固定工具相同才同步
-        if let Some(old) = json
-            .get("packageManager")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-        {
-            if let Some((pm_name, _)) = old.trim().split_once('@') {
-                if pm_name.eq_ignore_ascii_case(name) && exact_version {
-                    let after = format!("{name}@{version}");
-                    if old.trim() != after {
-                        parts.push((
-                            "packageManager".into(),
-                            old.trim().to_string(),
-                            after.clone(),
-                        ));
-                        json["packageManager"] = serde_json::json!(after);
-                    }
-                }
+        sync_dev_engine(json, name, version, &mut parts, notes);
+
+        if name == "node" {
+            if json.get("engines").is_none() {
+                json["engines"] = serde_json::json!({});
+            }
+            let Some(engines) = json.get_mut("engines").and_then(|v| v.as_object_mut()) else {
+                notes.push("engines 不是对象结构，未同步 engines.node。".to_string());
+                continue;
+            };
+            let after = format!(">={}", version.trim());
+            if engines.get("node").and_then(|v| v.as_str()) != Some(after.as_str()) {
+                let before = value_before(engines.get("node"));
+                engines.insert("node".into(), serde_json::json!(after.clone()));
+                parts.push(("engines.node".into(), before, after));
+            }
+        } else {
+            let after = format!("{name}@{}", version.trim());
+            if json.get("packageManager").and_then(|v| v.as_str()) != Some(after.as_str()) {
+                let before = value_before(json.get("packageManager"));
+                json["packageManager"] = serde_json::json!(after.clone());
+                parts.push(("packageManager".into(), before, after));
             }
         }
 
-        // devEngines.runtime（node）/ devEngines.packageManager（name 匹配）
-        if let Some(dev) = json.get_mut("devEngines").and_then(|v| v.as_object_mut()) {
-            let mut slots: Vec<&str> = Vec::new();
-            if name == "node" && dev.contains_key("runtime") {
-                slots.push("runtime");
-            }
-            if dev.contains_key("packageManager") {
-                slots.push("packageManager");
-            }
-            for slot in slots {
-                let Some(obj) = dev.get_mut(slot).and_then(|v| v.as_object_mut()) else {
-                    notes.push(format!("devEngines.{slot} 不是对象结构，未同步。"));
-                    continue;
-                };
-                let slot_name = obj
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let applies = if slot == "runtime" {
-                    name == "node"
-                } else {
-                    slot_name.eq_ignore_ascii_case(name)
-                };
-                if !applies {
-                    continue;
-                }
-                let Some(old) = obj.get("version").and_then(|v| v.as_str()).map(str::to_string)
-                else {
-                    continue;
-                };
-                if !exact_version {
-                    notes.push(format!(
-                        "固定值 {version} 不是具体版本，未写入 devEngines.{slot}。"
-                    ));
-                    continue;
-                }
-                if old.trim() != version.trim() {
-                    parts.push((
-                        format!("devEngines.{slot}"),
-                        old.trim().to_string(),
-                        version.trim().to_string(),
-                    ));
-                    obj.insert("version".into(), serde_json::json!(version.trim()));
-                }
-            }
-        }
-
-        // engines.<tool> / volta.<tool>：范围可保持原语义，只有覆盖不到时才改写
+        // engines.node 已统一为 >=固定版本；其它已有约束保留操作符，只替换其中的版本数字。
         for section in ["engines", "volta"] {
+            if section == "engines" && name == "node" {
+                continue;
+            }
             let Some(old) = json
                 .get(section)
                 .and_then(|s| s.get(name.as_str()))
@@ -979,21 +1096,29 @@ fn apply_field_sync(
     parts
 }
 
-/// 固定后同步 workspace 根 package.json 中已存在的同工具版本字段（落盘）。
-/// manifest 不存在或 specs 为空时静默无变更，不影响 vp 已完成的固定。
+/// 固定后补齐 workspace 根 package.json 的 Vite+ 配置并同步已有版本字段。
+/// manifest 不存在时在当前项目创建；specs 为空时不做变更。
 pub fn sync_pin_fields(cwd: &Path, specs: &[String]) -> Result<SyncOutcome, String> {
     let parsed: Vec<(String, String)> = specs
         .iter()
         .map(|s| split_spec(s))
         .filter(|(_, ver)| !ver.is_empty())
         .collect();
-    let path = workspace_manifest(cwd);
-    if parsed.is_empty() || !path.is_file() {
+    if parsed.is_empty() {
         return Ok(SyncOutcome::default());
     }
-    let text = fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {e}", norm(&path)))?;
-    let mut json: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| format!("{} 解析失败: {e}", norm(&path)))?;
+    let path = workspace_manifest(cwd);
+    let existed = path.is_file();
+    let text = if existed {
+        fs::read_to_string(&path).map_err(|e| format!("读取 {} 失败: {e}", norm(&path)))?
+    } else {
+        String::new()
+    };
+    let mut json: serde_json::Value = if existed {
+        serde_json::from_str(&text).map_err(|e| format!("{} 解析失败: {e}", norm(&path)))?
+    } else {
+        serde_json::json!({})
+    };
     if !json.is_object() {
         return Err(format!(
             "{} 不是 JSON 对象，无法同步版本字段。",
@@ -1014,7 +1139,7 @@ pub fn sync_pin_fields(cwd: &Path, specs: &[String]) -> Result<SyncOutcome, Stri
                 .to_string(),
             kind: "package.json · 版本字段同步".to_string(),
             key: "package".to_string(),
-            action: "update".to_string(),
+            action: if existed { "update" } else { "create" }.to_string(),
             before: Some(
                 parts
                     .iter()
@@ -1112,7 +1237,7 @@ fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
 pub fn write_manifest(path: &Path, original: &str, json: &serde_json::Value) -> Result<(), String> {
     let indent = detect_indent(original);
     let crlf = original.contains("\r\n");
-    let trailing_newline = original.ends_with('\n');
+    let trailing_newline = original.is_empty() || original.ends_with('\n');
     let mut buf = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
     let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
@@ -1368,19 +1493,24 @@ mod tests {
                 "    \"bun\": \"1.4.5\"\n",
                 "  },\n",
                 "  \"volta\": {\n",
-                "    \"node\": \"26.13.1\"\n",
+                "    \"node\": \"26.13.1\",\n",
+                "    \"bun\": \"1.4.5\"\n",
                 "  },\n",
                 "  \"packageManager\": \"bun@1.4.5\",\n",
                 "  \"devEngines\": {\n",
                 "    \"runtime\": {\n",
                 "      \"name\": \"node\",\n",
-                "      \"version\": \"26.13.1\"\n",
+                "      \"version\": \"26.13.1\",\n",
+                "      \"onFail\": \"warn\",\n",
+                "      \"custom\": \"keep\"\n",
                 "    },\n",
                 "    \"packageManager\": {\n",
                 "      \"name\": \"bun\",\n",
-                "      \"version\": \"1.4.5\"\n",
+                "      \"version\": \"1.4.5\",\n",
+                "      \"onFail\": \"warn\"\n",
                 "    }\n",
-                "  }\n",
+                "  },\n",
+                "  \"name\": \"fixture\"\n",
                 "}\n",
             ),
         )
@@ -1388,54 +1518,96 @@ mod tests {
     }
 
     #[test]
-    fn sync_updates_all_existing_fields_for_pin() {
-        let dir = temp_dir("sync-node");
+    fn sync_updates_complete_vite_plus_config_for_both_versions() {
+        let dir = temp_dir("sync-both");
         field_sync_fixture(&dir);
-        // 26.13.0 不在 ">=26.13.1" 范围内 → 范围改写；精确版本字段直接替换
-        let out = sync_pin_fields(&dir, &["node@26.13.0".into()]).unwrap();
+        let out = sync_pin_fields(
+            &dir,
+            &["node@26.14.0".into(), "bun@1.5.0".into()],
+        )
+        .unwrap();
         assert!(out.notes.is_empty());
         let text = fs::read_to_string(dir.join("package.json")).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-        // node 相关字段全部更新，bun 字段不受影响
-        assert_eq!(json.pointer("/engines/node").unwrap(), ">=26.13.0");
-        assert_eq!(json.pointer("/volta/node").unwrap(), "26.13.0");
-        assert_eq!(json.pointer("/devEngines/runtime/version").unwrap(), "26.13.0");
-        assert_eq!(json.pointer("/engines/bun").unwrap(), "1.4.5");
-        assert_eq!(json.pointer("/packageManager").unwrap(), "bun@1.4.5");
-
-        let out = sync_pin_fields(&dir, &["bun@1.5.0".into()]).unwrap();
-        assert!(!out.changes.is_empty());
-        let json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
-        assert_eq!(json.pointer("/packageManager").unwrap(), "bun@1.5.0");
+        assert_eq!(json.pointer("/devEngines/runtime/name").unwrap(), "node");
+        assert_eq!(
+            json.pointer("/devEngines/runtime/version").unwrap(),
+            "26.14.0"
+        );
+        assert_eq!(
+            json.pointer("/devEngines/runtime/onFail").unwrap(),
+            "download"
+        );
+        assert_eq!(
+            json.pointer("/devEngines/runtime/custom").unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            json.pointer("/devEngines/packageManager/name").unwrap(),
+            "bun"
+        );
         assert_eq!(
             json.pointer("/devEngines/packageManager/version").unwrap(),
             "1.5.0"
         );
+        assert_eq!(
+            json.pointer("/devEngines/packageManager/onFail").unwrap(),
+            "download"
+        );
+        assert_eq!(json.pointer("/engines/node").unwrap(), ">=26.14.0");
         assert_eq!(json.pointer("/engines/bun").unwrap(), "1.5.0");
-        assert_eq!(json.pointer("/devEngines/runtime/version").unwrap(), "26.13.0");
-        // 键序保持：根级第一个键仍是 engines
-        let text = fs::read_to_string(dir.join("package.json")).unwrap();
+        assert_eq!(json.pointer("/packageManager").unwrap(), "bun@1.5.0");
+        assert_eq!(json.pointer("/volta/node").unwrap(), "26.14.0");
+        assert_eq!(json.pointer("/volta/bun").unwrap(), "1.5.0");
+        assert_eq!(json.pointer("/name").unwrap(), "fixture");
         assert!(text.starts_with("{\n  \"engines\""), "indent/key order changed");
         assert!(text.ends_with("}\n"));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn sync_is_idempotent_and_respects_covering_ranges() {
+    fn sync_creates_missing_manifest_and_is_idempotent() {
+        let dir = temp_dir("sync-create");
+        let specs = ["node@26.14.0".into(), "bun@1.5.0".into()];
+        let out = sync_pin_fields(&dir, &specs).unwrap();
+        assert_eq!(out.changes[0].action, "create");
+        let text = fs::read_to_string(dir.join("package.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            json.pointer("/devEngines/runtime/onFail").unwrap(),
+            "download"
+        );
+        assert_eq!(
+            json.pointer("/devEngines/packageManager/onFail").unwrap(),
+            "download"
+        );
+        assert_eq!(json.pointer("/engines/node").unwrap(), ">=26.14.0");
+        assert_eq!(json.pointer("/packageManager").unwrap(), "bun@1.5.0");
+        assert!(text.ends_with("}\n"));
+        let out = sync_pin_fields(&dir, &specs).unwrap();
+        assert!(out.changes.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_strictly_retargets_ranges_and_stays_idempotent() {
         let dir = temp_dir("sync-idempotent");
         fs::write(
             dir.join("package.json"),
             r#"{"engines":{"node":">=26.13.1","bun":"1.4.5"}}"#,
         )
         .unwrap();
-        // 范围已覆盖固定版本（27.0.0 >= 26.13.1）→ 不改写
-        let out = sync_pin_fields(&dir, &["node@27.0.0".into()]).unwrap();
-        assert!(out.changes.is_empty(), "expected no change");
+        // 范围覆盖固定版本时也要收窄（26.14.0 >= 26.13.1 → 改写为 >=26.14.0）
+        let out = sync_pin_fields(&dir, &["node@26.14.0".into()]).unwrap();
+        assert!(!out.changes.is_empty());
         let json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
-        assert_eq!(json.pointer("/engines/node").unwrap(), ">=26.13.1");
+        assert_eq!(json.pointer("/engines/node").unwrap(), ">=26.14.0");
         // 再执行一次完全相同的同步 → 无变更（幂等）
+        let out = sync_pin_fields(&dir, &["node@26.14.0".into()]).unwrap();
+        assert!(out.changes.is_empty(), "expected no change");
+        let out = sync_pin_fields(&dir, &["bun@1.4.5".into()]).unwrap();
+        assert!(!out.changes.is_empty());
         let out = sync_pin_fields(&dir, &["bun@1.4.5".into()]).unwrap();
         assert!(out.changes.is_empty());
         // 无效固定值（别名）→ 不写入，只记录提示
@@ -1446,29 +1618,30 @@ mod tests {
     }
 
     #[test]
-    fn sync_flags_unparseable_constraint() {
+    fn sync_flags_unparseable_existing_constraint() {
         let dir = temp_dir("sync-alias");
-        fs::write(
-            dir.join("package.json"),
-            r#"{"engines":{"node":"lts"}}"#,
-        )
-        .unwrap();
-        let out = sync_pin_fields(&dir, &["node@26.13.1".into()]).unwrap();
-        assert!(out.changes.is_empty());
-        assert!(out.notes.iter().any(|n| n.contains("engines.node")));
-        let text = fs::read_to_string(dir.join("package.json")).unwrap();
-        assert_eq!(text, r#"{"engines":{"node":"lts"}}"#);
+        fs::write(dir.join("package.json"), r#"{"engines":{"bun":"latest"}}"#).unwrap();
+        let out = sync_pin_fields(&dir, &["bun@1.4.5".into()]).unwrap();
+        assert!(!out.changes.is_empty());
+        assert!(out.notes.iter().any(|n| n.contains("engines.bun")));
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+        assert_eq!(json.pointer("/engines/bun").unwrap(), "latest");
+        assert_eq!(json.pointer("/packageManager").unwrap(), "bun@1.4.5");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn preview_includes_field_sync_for_text_target() {
+    fn preview_text_target_includes_both_specs_and_manifest() {
         let dir = temp_dir("sync-preview");
         field_sync_fixture(&dir);
-        // 自动目标 + node spec：vp 写 .node-version，manifest 由字段同步更新
-        let changes = preview(&dir, &["node@26.13.0".into()], "", false).unwrap();
+        fs::write(dir.join(".node-version"), "26.13.1\n").unwrap();
+        let specs = ["node@26.14.0".into(), "bun@1.5.0".into()];
+        let changes = preview(&dir, &specs, "node-version", false).unwrap();
+        assert_eq!(changes.len(), 2);
         let text_change = changes.iter().find(|c| c.kind == "node-version").unwrap();
-        assert_eq!(text_change.action, "create");
+        assert_eq!(text_change.action, "update");
+        assert_eq!(text_change.after.as_deref(), Some("26.14.0"));
         let manifest_change = changes
             .iter()
             .find(|c| c.kind == "package.json · 版本字段同步")
@@ -1476,12 +1649,14 @@ mod tests {
         assert_eq!(manifest_change.action, "update");
         let before = manifest_change.before.as_deref().unwrap();
         let after = manifest_change.after.as_deref().unwrap();
-        assert!(before.contains("engines.node = >=26.13.1"));
-        assert!(after.contains("engines.node = >=26.13.0"));
-        assert!(before.contains("volta.node = 26.13.1"));
-        assert!(after.contains("devEngines.runtime = 26.13.0"));
-        // unpin 方向不做字段同步
-        let unpinned = preview(&dir, &["node@26.13.0".into()], "", true).unwrap();
+        assert!(before.contains("devEngines.runtime.onFail = warn"));
+        assert!(after.contains("devEngines.runtime.onFail = download"));
+        assert!(after.contains("devEngines.runtime.version = 26.14.0"));
+        assert!(after.contains("devEngines.packageManager.version = 1.5.0"));
+        assert!(after.contains("engines.node = >=26.14.0"));
+        assert!(after.contains("packageManager = bun@1.5.0"));
+        assert!(after.contains("volta.node = 26.14.0"));
+        let unpinned = preview(&dir, &["node@26.14.0".into()], "", true).unwrap();
         assert!(unpinned
             .iter()
             .all(|c| c.kind != "package.json · 版本字段同步"));
@@ -1489,29 +1664,40 @@ mod tests {
     }
 
     #[test]
-    fn preview_merges_vp_write_and_field_sync() {
-        let dir = temp_dir("sync-merge");
-        field_sync_fixture(&dir);
-        // 自动目标 + bun spec：vp 写 packageManager，同步补 devEngines / engines
-        let changes = preview(&dir, &["bun@1.5.0".into()], "", false).unwrap();
-        assert_eq!(changes.len(), 1);
-        let change = &changes[0];
-        assert_eq!(change.kind, "package.json · packageManager / engines");
-        assert!(change
-            .before
-            .as_deref()
-            .unwrap()
-            .contains("packageManager = bun@1.4.5"));
-        assert!(change
-            .before
-            .as_deref()
-            .unwrap()
-            .contains("engines.bun = 1.4.5"));
-        assert!(change
-            .after
-            .as_deref()
-            .unwrap()
-            .contains("devEngines.packageManager = 1.5.0"));
+    fn preview_creates_manifest_and_nvmrc_for_missing_project() {
+        let dir = temp_dir("sync-create-preview");
+        let specs = ["node@26.14.0".into(), "bun@1.5.0".into()];
+        let changes = preview(&dir, &specs, "nvmrc", false).unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(changes
+            .iter()
+            .any(|c| c.kind == "nvmrc" && c.action == "create"));
+        let manifest = changes
+            .iter()
+            .find(|c| c.kind == "package.json · 版本字段同步")
+            .unwrap();
+        assert_eq!(manifest.action, "create");
+        let after = manifest.after.as_deref().unwrap();
+        assert!(after.contains("devEngines.runtime.version = 26.14.0"));
+        assert!(after.contains("devEngines.packageManager.version = 1.5.0"));
+        assert!(after.contains("packageManager = bun@1.5.0"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_auto_updates_existing_nvmrc() {
+        let dir = temp_dir("sync-auto-text");
+        fs::write(dir.join("package.json"), "{}\n").unwrap();
+        fs::write(dir.join(".nvmrc"), "26.13.1\n").unwrap();
+        let specs = ["node@26.14.0".into(), "bun@1.5.0".into()];
+        let changes = preview(&dir, &specs, "", false).unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(changes
+            .iter()
+            .any(|c| c.kind == "nvmrc" && c.action == "update"));
+        assert!(changes
+            .iter()
+            .any(|c| c.kind == "package.json · 版本字段同步" && c.action == "update"));
         let _ = fs::remove_dir_all(&dir);
     }
 

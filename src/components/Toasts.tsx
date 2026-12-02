@@ -1,4 +1,5 @@
 import Icon, { type IconName } from "./Icon";
+import { useI18n } from "../lib/i18n";
 
 export type ToastKind = "info" | "success" | "error";
 
@@ -22,6 +23,7 @@ export default function Toasts({
   toasts: Toast[];
   onClose: (id: string) => void;
 }) {
+  const { t: translate } = useI18n();
   if (toasts.length === 0) return null;
   return (
     <div className="toasts">
@@ -31,7 +33,7 @@ export default function Toasts({
           className={`toast ${t.kind}`}
           onClick={() => onClose(t.id)}
           role="alert"
-          title="点击关闭"
+          title={translate("点击关闭")}
         >
           <span className="toast-icon" aria-hidden="true">
             <Icon name={ICONS[t.kind]} size={13} />

@@ -2,7 +2,7 @@
 
 **Vite+ 环境管理的桌面 GUI。** 把 `vp env` 的安装、切换、固定与审计变成可点、可预览、可回退的操作。
 
-![系统页](docs/system.png)
+![系统页](docs/system-zh.png)
 
 Windows 桌面应用，Tauri 2 + React 19，单个免安装 exe（约 5.8 MB），只依赖系统自带的 WebView2。运行时要求本机已安装 **Vite+ ≥ 1.7.0**（[viteplus.dev](https://viteplus.dev)），所有版本操作都通过它的 `vp env` 命令完成。
 
@@ -44,7 +44,7 @@ Windows 桌面应用，Tauri 2 + React 19，单个免安装 exe（约 5.8 MB）�
 - 顶部常驻项目路径，所有查询与写入都限定在该目录；未选目录时只显示选择引导
 - 四张状态卡：当前 Node、生效 pin 数、包管理器、托管模式与项目根
 - **只读解析**：`.nvmrc` / `.node-version` / `.nvmcp` / `engines` / `volta` / `packageManager` / `devEngines`，展示命中值、生效层级、被覆盖项与冲突（范围与具体版本能互相覆盖时不算冲突）
-- **pin / unpin**：写入目标可选 自动 / `.node-version` / `.nvmrc` / `devEngines` / `packageManager`；自动模式下 Node 写入当前目录，包管理器写入 workspace 根 `package.json`。执行前展示**文件级变更预览**（新建 / 修改 / 移除 + 路径），改到项目之外的上层目录会标注影响范围
+- **pin / unpin**：写入目标可选 自动 / `.node-version` / `.nvmrc` / `devEngines` / `packageManager`；自动模式下 Node 写入当前目录，包管理器在已有顶层 `packageManager` 时更新它、否则写入 `devEngines`。执行前展示**文件级变更预览**（新建 / 修改 / 移除 + 路径），改到项目之外的上层目录会标注影响范围；固定后同工具的 `engines` / `volta` / `devEngines` 字段一并对齐，包管理器两处声明重复时只保留一处（优先顶层 `packageManager`）
 - **Vite+ 依赖同步**：面板按需出现，已对齐即隐藏；目标版本永远是**本机 CLI 版本**，不追 registry 的「最新」，避免把项目写到 CLI 尚不支持的版本
 
   | 项目声明          | 面板行为                                                                                                   |
@@ -74,19 +74,41 @@ Windows 桌面应用，Tauri 2 + React 19，单个免安装 exe（约 5.8 MB）�
 
 ## 界面
 
+界面支持中 / 英文切换（标题栏右上角的 `EN` / `中` 按钮），语言选择保存在本机。下面按中英文各给一组，四个页面在两种语言下布局一致。
+
+**中文**
+
 顶部即系统页：左栏状态与审计，右栏版本管理，底部命令输出。
+
+![系统页](docs/system-zh.png)
 
 **系统 · 可安装版本** —— 按大版本分组，每组最新 3 个：
 
-![系统 · 可安装版本](docs/system-versions.png)
+![系统 · 可安装版本](docs/system-versions-zh.png)
 
 **项目** —— 顶部路径限定作用范围，左栏系统已装版本，右栏项目环境与固定：
 
-![项目页](docs/project.png)
+![项目页](docs/project-zh.png)
 
 **设置** —— 外观、窗口、vp 探测、版本数据源、数据与关于：
 
-![设置页](docs/settings.png)
+![设置页](docs/settings-zh.png)
+
+**English**
+
+![System](docs/system-en.png)
+
+**System · Available versions**
+
+![System · Available versions](docs/system-versions-en.png)
+
+**Projects**
+
+![Projects](docs/project-en.png)
+
+**Settings**
+
+![Settings](docs/settings-en.png)
 
 ## 技术栈
 
@@ -165,6 +187,40 @@ bun run package        # = bun scripts/package.ts
 
 > 直接 `cargo build --release` 只会把裸 exe 放在 `src-tauri/target/release/envmanager.exe`；要可分发产物请用上面的命令。
 
+## 版本与发版
+
+版本号有两层，都由 `scripts/release.ts` 统一维护，**不要手改**：
+
+| 层级     | 字段                | 位置                                              | 作用                                   |
+| -------- | ------------------- | ------------------------------------------------- | -------------------------------------- |
+| 对外版本 | `version`（x.y.z）  | `package.json` / `tauri.conf.json` / `Cargo.toml` | 展示、文件版本资源、Gitee 标签         |
+| 内部版本 | `build`（自增整数） | `package.json` / `version.json`                   | 同一 semver 下的重新构建也能识别出更新 |
+
+启动 1.5 秒后应用会静默请求 `https://gitee.com/jiyao9385/env-manager/raw/master/version.json`：远端 semver 更高、或 semver 相同但 `build` 更大时，标题栏右侧出现「vX.Y.Z 可升级」提示，点击打开发行版页。检查失败不打扰用户，设置 → 关于里可以手动检查。
+
+版本号分两条线：**代码里的版号**（`package.json` / `tauri.conf.json` / `Cargo.toml`）永远指向下一个要发的版本，**`version.json`** 只记录已经发出去的那一版。发版脚本会在发布提交之后自动把代码版号迭代到下一版，所以平时的提交天然属于下一版，不需要手动动版本号。
+
+面向用户的改动记录在 [CHANGELOG.md](CHANGELOG.md)：未发版的改动写进「未发布」段，发版时由脚本归档成版本段，Gitee 发行版说明也从这里取。
+
+```bash
+# 发布当前开发版号（打包 + 归档日志 + 提交打标签推送 + 迭代到下一版）
+bun scripts/release.ts --bump --commit
+
+# 换一个版本号发、只打包不提交
+bun scripts/release.ts 0.2.0
+```
+
+改完版本并打包后，用令牌自动创建 Gitee 发行版并上传附件（令牌从 `~/.gitee-token` 或环境变量读）：
+
+```bash
+bun scripts/gitee-release.ts
+bun scripts/gitee-release.ts --dry-run   # 只看要发什么，不发请求
+```
+
+> **完整发版流程见 [docs/release.md](docs/release.md)**：前置检查、版本决策、自检、提交推送、发行版创建、发布后核对、回滚与常见错误，按「命令 + 期望输出 + 停止条件」组织，可以直接交给 AI 工具照做（文末有提示词模板）。
+
+用户侧：标题栏出现「vX.Y.Z 可升级」→ 打开下载页 → 替换旧 `EnvManager.exe`，`config.json` 不受影响。`version.json` 必须推到 `master`，它是用户端检测的唯一数据源；换仓库时 `src-tauri/src/update.rs` 的 `MANIFEST_URL` 与 `scripts/release.ts` 的 `REPO` 要一起改。
+
 ## 数据与配置
 
 ```json
@@ -209,13 +265,14 @@ bun run package        # = bun scripts/package.ts
 ## 项目结构
 
 ```
-docs/                    界面截图
+docs/                    界面截图 + release.md（发版手册）
 src/
   App.tsx                导航、视图切换、配置读写、主题、尺寸提示
   components/            TitleBar / SystemView / ProjectView / SettingsView / StatusCard
                          OperationFeedback / ConsolePanel / ConfigRecovery / Toasts / EmptyState / Icon / Logo
   lib/                   api.ts（命令封装）/ envShared.tsx（快照缓存与操作）
-                         version.ts / spec.ts（语义化版本与单测）/ theme.ts / appMeta.ts
+                         version.ts / spec.ts（语义化版本与单测）/ theme.ts
+                         appMeta.ts（版本号出处）/ update.ts（更新检测）
   styles.css             全局样式
 src-tauri/src/
   lib.rs                 窗口、单实例、命令注册、退出清理
@@ -223,7 +280,11 @@ src-tauri/src/
   pin.rs                 项目 pin 只读解析、diff 预览与备份
   vpsync.rs              vite-plus 依赖同步：registry 版本 / core 映射、package.json 改写
   config.rs              config.json 原子读写与恢复
-scripts/                 打包 / 开发启动 / 端口探测 / 图标素材
+  update.rs              自身更新检测（读 version.json 清单）
+version.json             最新版本清单，供已装客户端检查更新
+CHANGELOG.md             面向用户的改动记录（未发布段累积，发版归档）
+scripts/                 打包（package.ts）/ 发版（release.ts）/ Gitee 发行版（gitee-release.ts）
+                         开发启动 / 端口探测 / 图标素材
 ```
 
 ## 已知上游问题
